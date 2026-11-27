@@ -1,19 +1,139 @@
 #!/bin/bash
-# uninstall_callback — 彻底清理 mihomo 进程和端口
+# uninstall_callback — 清理本应用的进程与端口
+# v1.1.6 — 不再按进程名 pkill -f "mihomo"（会误杀同机其他 mihomo / Clash 实例），
+#          改为只按「本应用目录下的路径」精确匹配；数据目录保留（重装可复用）。
+set -uo pipefail
+
 APP_NAME="${TRIM_APPNAME:-mihomo-core}"
+APP_DIR="${TRIM_APPDEST:-/var/apps/${APP_NAME}}"
 DATA_DIR="${TRIM_PKGVAR:-/vol4/@appdata/${APP_NAME}}"
 LOG="${DATA_DIR}/mihomo.log"
-echo "[$(date '+%F %T')] uninstall: cleaning up" >> "${LOG}" 2>/dev/null || true
+API_PORT="${MIHOMO_API_PORT:-9090}"
+PROXY_PORT="${MIHOMO_PROXY_PORT:-7890}"
+STATUS_PORT="${MIHOMO_STATUS_PORT:-9092}"
 
-# 杀进程
-pkill -9 -f "mihomo" 2>/dev/null || true
-pkill -9 -f "status_server" 2>/dev/null || true
+mkdir -p "${DATA_DIR}" 2>/dev/null || true
+log() { echo "[$(date '+%F %T')] $*" >>"${LOG}" 2>/dev/null || true; }
+have() { command -v "$1" >/dev/null 2>&1; }
 
-# 释放端口
-fuser -k 9090/tcp 7890/tcp 9092/tcp 2>/dev/null || true
+# 读进程命令行：优先 /proc（精简系统上 ps 可能不支持 -o）
+pid_cmdline() {
+    local p="$1"
+    [ -d "/proc/${p}" ] && { tr '\0' ' ' <"/proc/${p}/cmdline" 2>/dev/null; return 0; }
+    ps -p "${p}" -o args= 2>/dev/null
+}
 
-# 清理 PID 文件
-rm -f "${DATA_DIR}/mihomo.pid" "${DATA_DIR}/status.pid" 2>/dev/null || true
+match_pids() {
+    local needle="$1" p
+    [ -n "${needle}" ] || return 0
+    if have pgrep; then
+        pgrep -f -- "${needle}" 2>/dev/null || true
+        return 0
+    fi
+    if [ -d /proc ]; then
+        for p in /proc/[0-9]*; do
+            [ -r "${p}/cmdline" ] || continue
+            case "$(tr '\0' ' ' <"${p}/cmdline" 2>/dev/null)" in
+                *"${needle}"*) echo "${p#/proc/}" ;;
+            esac
+        done
+        return 0
+    fi
+    if have ps; then
+        ps -ef 2>/dev/null | while read -r pid _rest; do
+            case "${pid}" in ''|*[!0-9]*) continue ;; esac
+            case "${_rest}" in *"${needle}"*) echo "${pid}" ;; esac
+        done
+    fi
+    return 0
+}
 
-echo "[$(date '+%F %T')] uninstall: done" >> "${LOG}" 2>/dev/null || true
+RUN_DIR="${APP_DIR}"
+[ -f "${RUN_DIR}/mihomo" ] || [ ! -f "${APP_DIR}/target/mihomo" ] || RUN_DIR="${APP_DIR}/target"
+
+# 不可杀：自身 + 全部祖先 + 其它生命周期脚本（fnOS 的调用链可能带本应用路径）
+protected_pids() {
+    local p="$1" i=0 ppid=""
+    while [ -n "${p}" ] && [ "${p}" != "0" ] && [ "${p}" != "1" ] && [ "${i}" -lt 32 ]; do
+        echo "${p}"
+        ppid=""
+        [ -r "/proc/${p}/stat" ] && ppid=$(awk '{print $4}' "/proc/${p}/stat" 2>/dev/null) || ppid=""
+        case "${ppid}" in ''|*[!0-9]*) break ;; esac
+        p="${ppid}"; i=$((i + 1))
+    done
+}
+PROTECTED_LIST=$(protected_pids "$$" | tr '\n' ' ')
+
+is_protected() {
+    local p="$1" cmd="$2"
+    [ "${p}" = "$$" ] && return 0
+    case " ${PROTECTED_LIST} " in *" ${p} "*) return 0 ;; esac
+    case "${cmd}" in
+        *"/cmd/main"*|*"/main "*|*config_callback*|*config_init*|*install_callback*|\
+        *install_init*|*upgrade_callback*|*upgrade_init*|*uninstall_callback*|\
+        *uninstall_init*|*mihomoctl*) return 0 ;;
+    esac
+    return 1
+}
+
+log "uninstall: cleaning up"
+
+kill_scoped() {
+    # 只杀命令行里带本应用路径的进程
+    local pat="$1" p cmd
+    [ -n "${pat}" ] || return 0
+    for p in $(match_pids "${pat}"); do
+        case "${p}" in ''|*[!0-9]*) continue ;; esac
+        cmd=$(pid_cmdline "${p}") || continue
+        is_protected "${p}" "${cmd}" && continue
+        log "uninstall: kill pid ${p} (${cmd})"
+        kill -9 "${p}" 2>/dev/null || true
+    done
+}
+
+# 1) 按 PID 文件优雅停止
+for pf in "${DATA_DIR}/mihomo.pid" "${DATA_DIR}/status.pid"; do
+    if [ -f "${pf}" ]; then
+        pid=$(cat "${pf}" 2>/dev/null | tr -dc '0-9') || true
+        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+            kill "${pid}" 2>/dev/null || true
+            for _ in 1 2 3; do
+                kill -0 "${pid}" 2>/dev/null || break
+                sleep 1
+            done
+            kill -9 "${pid}" 2>/dev/null || true
+        fi
+        rm -f "${pf}" 2>/dev/null || true
+    fi
+done
+
+# 2) 按本应用路径精确清理残留（绝不 pkill -f mihomo）
+kill_scoped "${APP_DIR}/"
+[ "${RUN_DIR}" != "${APP_DIR}" ] && kill_scoped "${RUN_DIR}/"
+kill_scoped "/${APP_NAME}/target/status_server.py"
+kill_scoped "@appcenter/${APP_NAME}"
+
+# 3) 只释放属于本应用的端口占用
+if have lsof; then
+    for port in "${API_PORT}" "${PROXY_PORT}" "${STATUS_PORT}"; do
+        for p in $(lsof -ti ":${port}" 2>/dev/null); do
+            case "${p}" in ''|*[!0-9]*) continue ;; esac
+            cmd=$(pid_cmdline "${p}") || continue
+            is_protected "${p}" "${cmd}" && { log "uninstall: pid ${p} is protected, left alone"; continue; }
+            case "${cmd}" in
+                "${APP_DIR}"/*|"${RUN_DIR}"/*|*"/${APP_NAME}/"*)
+                    log "uninstall: free port ${port} (pid ${p})"
+                    kill -9 "${p}" 2>/dev/null || true ;;
+                *) log "uninstall: port ${port} held by foreign pid ${p}, left alone" ;;
+            esac
+        done
+    done
+fi
+
+# 4) 清锁与临时文件（数据目录本身保留）
+rm -rf "${DATA_DIR}/lifecycle.lock.d" "${DATA_DIR}/lifecycle.lock" 2>/dev/null || true
+rm -f "${DATA_DIR}/config.yaml.new" "${DATA_DIR}/config.yaml.prev" \
+      "${DATA_DIR}/mihomo.new" "${DATA_DIR}/mihomo.new.gz" "${DATA_DIR}"/*.part 2>/dev/null || true
+
+log "uninstall: done (数据目录保留: ${DATA_DIR})"
 exit 0

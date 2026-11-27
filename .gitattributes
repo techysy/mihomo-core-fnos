@@ -1,0 +1,31 @@
+# fnOS 生命周期脚本与 Python 服务必须是 LF 换行：
+# 带 CRLF 时 NAS 上会报 «/bin/bash^M: bad interpreter» 或 Python 语法错误。
+# 本机 core.autocrlf=true，因此这里显式锁定，避免 Windows 检出/提交时被改写。
+* text=auto eol=lf
+
+*.sh                text eol=lf
+cmd/*               text eol=lf
+config_callback     text eol=lf
+config_init         text eol=lf
+install_callback    text eol=lf
+install_init        text eol=lf
+uninstall_callback  text eol=lf
+uninstall_init      text eol=lf
+upgrade_callback    text eol=lf
+upgrade_init        text eol=lf
+main                text eol=lf
+
+*.py                text eol=lf
+manifest            text eol=lf
+*.md                text eol=lf
+*.txt               text eol=lf
+*.yml               text eol=lf
+*.json              text eol=lf
+
+# 二进制
+*.fpk               binary
+*.gz                binary
+*.png               binary
+*.svg               text eol=lf
+*.metadb            binary
+*.dat               binary

@@ -1,0 +1,80 @@
+name: Tests (离线自测)
+
+# 只跑离线自测：不联网、不下载内核、不打 fpk，几秒到几十秒内完成。
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 语法检查（bash 脚本）
+        run: |
+          set -euo pipefail
+          for f in cmd/*; do bash -n "$f"; done
+          echo "bash 语法 OK"
+
+      - name: 语法检查（Python）
+        run: |
+          set -euo pipefail
+          python -m py_compile app/status_server.py app/mihomoctl scripts/selftest.py scripts/gen_icon.py
+          echo "python 语法 OK"
+
+      - name: 生命周期脚本必须是 LF 且无 NUL
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib, sys
+          targets = list(pathlib.Path('cmd').glob('*')) + [
+              pathlib.Path('app/mihomoctl'), pathlib.Path('app/status_server.py'),
+              pathlib.Path('manifest'), pathlib.Path('wizard/config'),
+              pathlib.Path('app/ui/config')]
+          crlf = [str(p) for p in targets if p.is_file() and b'\r' in p.read_bytes()]
+          nul = [str(p) for p in targets if p.is_file() and b'\x00' in p.read_bytes()]
+          if crlf or nul:
+              print('CRLF:', crlf or 'none')
+              print('NUL :', nul or 'none')
+              sys.exit(1)
+          print('换行符与字节检查通过')
+          PY
+
+      - name: 页面不得含浏览器原生弹窗
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import re, sys
+          src = open('app/status_server.py', encoding='utf-8').read()
+          hits = re.findall(r'(?<![\w.$])(?:window\.)?(?:confirm|alert|prompt)\s*\(', src)
+          if hits:
+              print('发现原生弹窗调用:', hits)
+              sys.exit(1)
+          print('无原生 confirm/alert/prompt')
+          PY
+
+      - name: 离线自测
+        run: python scripts/selftest.py -v
+
+      - name: 失败时保留自测输出
+        if: failure()
+        run: |
+          echo "=== 复跑并保留工作目录 ==="
+          python scripts/selftest.py -v --keep || true
+          ls -la .selftest 2>/dev/null || true

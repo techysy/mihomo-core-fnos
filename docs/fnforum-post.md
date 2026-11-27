@@ -32,7 +32,11 @@
 | 特性 | 说明 |
 |------|------|
 | ⚡ 独立 mihomo 内核 | 纯服务，开机自启，稳定 |
-| 📊 自带状态页 | 显示内核在线 / 版本 / 节点数 / 规则数 |
+| 📊 自带状态页 | 显示内核在线 / 版本 / 面板版本 / 节点数 / 规则数 |
+| 🖱️ 页面内对话框 | 更新确认、分步进度、结果都在页面里，不再弹浏览器原生对话框 |
+| 🔁 内核热更新 | 点一下就跟上游最新版，无需重新打包；失败自动保留原内核 |
+| 🛡️ 配置写不坏 | 新配置先过内核 `mihomo -t` 校验，原子写入，失败回滚 |
+| 🧰 命令行 mihomoctl | 状态 / 体检 / 订阅读写 / 更新 / 规则 / 日志，状态页挂了也能修 |
 | 🧭 配合 MetaCubeXD | 优雅的面板，管理节点、规则、连接 |
 | 🌍 局域网代理 | mixed 7890，全屋设备可走 NAS 代理 |
 | 📦 geoip 预置 | 首次启动无需公网下载，开箱即用 |
@@ -126,13 +130,38 @@ fuser -k 9090/tcp 7890/tcp 9092/tcp    # 释放端口
 ss -tln | grep -E ':9090|:7890|:9092'  # 确认已释放（应无输出）
 ```
 
+> ⚠️ `pkill -f mihomo` 会结束**所有**命令行含 mihomo 的进程。NAS 上还跑着别的 mihomo / Clash（其他应用、Docker 容器）时，请改用 `lsof -i :9090` 找到 PID、`ps -p <PID> -o args=` 确认是本应用后再 `kill -9 <PID>`。
+> v1.1.6 起应用自身的停止 / 卸载逻辑已改为只清理本应用目录的进程，先试 `cmd/main stop` 通常就够了。
+
 ### Q：状态页显示"Clash API 离线"？
 - 确认内核已启动（App Center 里状态为"运行中"）
 - 检查 `9090` 端口是否被占用
+- 直接跑体检，一次看清哪里不对：
+  ```bash
+  /vol4/@appcenter/mihomo-core/mihomoctl doctor
+  ```
 
 ### Q：MetaCubeXD 连不上？
 - 用 NAS 的局域网 IP，不要用 `127.0.0.1`
 - 确认 9090 端口可达（局域网内其他设备能 ping 通 NAS）
+
+### Q：更新订阅后提示"新配置校验未通过"？
+订阅内容有问题（缺策略组、节点字段不合法、返回的是 HTML 登录页或 Base64 节点列表）。
+**原配置没有被改动**，按提示的原因处理订阅侧后重试即可。
+
+### Q：命令行怎么用？
+随包附带 `mihomoctl`，在 NAS 的 SSH 终端里直接运行（不需要状态页在线）：
+
+```bash
+cd /vol4/@appcenter/mihomo-core
+./mihomoctl status            # 总览
+./mihomoctl doctor            # 体检
+./mihomoctl sub update        # 重新拉取订阅
+./mihomoctl core check        # 只查上游最新版
+./mihomoctl rules add openai.com
+./mihomoctl logs 200 --grep "error|fatal"
+./mihomoctl --help            # 全部命令
+```
 
 ---
 

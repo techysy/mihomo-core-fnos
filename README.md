@@ -10,7 +10,7 @@
 [![Python](https://img.shields.io/badge/Python-%E2%89%A5%203.7-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![License](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT%20%2B%20GPLv3%EF%BC%88%E5%86%85%E6%A0%B8%EF%BC%89-f59e0b)](LICENSE)
 
-[下载](#下载) · [功能](#功能) · [快速开始](#快速开始) · [配置与订阅](#配置与订阅) · [状态页 API](#状态页-api) · [更新日志](CHANGELOG.md) · [使用说明](docs/USER-GUIDE.md)
+[下载](#下载) · [功能](#功能) · [快速开始](#快速开始) · [配置与订阅](#配置与订阅) · [命令行 mihomoctl](#命令行-mihomoctl) · [状态页 API](#状态页-api) · [更新日志](CHANGELOG.md) · [使用说明](docs/USER-GUIDE.md)
 
 <img src="https://github.com/user-attachments/assets/c46ff9d2-d7df-4b34-a07f-e85866b48aaa" width="860" alt="Mihomo Core 状态页与 MetaCubeXD 面板">
 
@@ -56,24 +56,35 @@
 ## 功能
 
 **内核服务**
-- **开机自启**：mihomo 内核作为 fnOS 应用服务运行，`cmd/main` 负责启动、停止、状态检测；启动后最多等待 20 秒确认 9090 就绪
+- **开机自启**：mihomo 内核作为 fnOS 应用服务运行，`cmd/main` 负责启动、停止、状态、重启、体检；启动后轮询确认 API 就绪（超时默认 40 秒，可用 `MIHOMO_START_WAIT` 调整），并能识别「进程起来就退出」的情况
+- **启动串行化**：生命周期操作加文件锁（`flock`，无 flock 时用 `mkdir` 原子锁并自动回收脏锁），应用中心并发调用不会重复拉起内核
 - **规则数据预置**：安装包自带 `geoip.metadb` 与 `geosite.dat`，启动时复制到数据目录，避免内核首次启动从公网下载失败
-- **进程与端口清理**：停止 / 升级 / 卸载时结束内核与状态页进程并释放 7890 / 9090 / 9092；启动时若 9090 已在服务则视为已运行，不重复拉起
+- **进程与端口清理**：停止 / 升级 / 卸载时只结束**本应用目录**的进程并释放 7890 / 9090 / 9092 —— 不再 `pkill -f mihomo`，同机跑着其他 mihomo / Clash 实例也不会被误杀；启动时若 9090 确由 mihomo 应答才视为已运行
 
 **订阅**
-- **应用设置填订阅**：在应用中心「应用设置」填订阅名称和链接，每次启动时以 `clash.meta` UA 拉取完整 YAML 写入 `config.yaml`（完整配置模式：节点、分组、规则全按订阅内容）
-- **防止订阅断开局域网**：拉取后自动改写 `mixed-port` / `port` / `socks-port` 为 `7890`、`external-controller` 为 `0.0.0.0:9090`，并强制 `allow-lan: true`（缺行则追加）
+- **应用设置填订阅**：在应用中心「应用设置」填订阅名称和链接，每次启动时以 `clash.meta` UA 拉取完整 YAML 写入 `config.yaml`（完整配置模式：节点、分组、规则全按订阅内容）；保存后立刻在后台拉取生效，慢订阅源不会卡住保存动作
+- **防止订阅断开局域网**：拉取后强制 `mixed-port` / `port` / `socks-port` 为 `7890`、`external-controller` 为 `0.0.0.0:9090`、`allow-lan: true` —— **订阅里缺这几行也会补上**（v1.1.6 前只改写已存在的行）
+- **写坏配置不可能**：新配置先落 `config.yaml.new`，用内核 `mihomo -t` **校验通过才替换正式配置**；原子写盘（fsync + rename），热重载失败自动回滚旧配置，中途断电/断网不会留下半份配置
+- **内容判定**：订阅返回 HTML（需登录 / 被拦截）、JSON、Base64 节点列表或空响应时，直接给出原因并中止，不会把垃圾写进配置
 - **手动获取 + 热重载**：状态页点击「订阅」行即可重新拉取，通过 Clash API `PUT /configs?force=true` 热重载，不重启进程；已配置订阅但还没有节点时，打开状态页会自动获取一次
 
 **自定义规则**（v1.1.4+）
-- **订阅更新不覆盖**：自定义规则单独保存在数据目录的 `custom-rules.txt`，每次拉取订阅后以 `type: file` 的 rule-provider 重新注入，并在 `MATCH` 兜底规则之前插入 `RULE-SET,custom,💬 Ai平台`
-- **局域网 API 添加**：`POST /api/custom_rules` 追加一条规则并自动热重载，方便脚本 / Agent 调用（见 [状态页 API](#状态页-api)）
+- **订阅更新不覆盖**：自定义规则单独保存在数据目录的 `custom-rules.txt`，每次拉取订阅后以 `type: file` 的 rule-provider 重新注入，并在 `MATCH` 兜底规则之前插入 `RULE-SET,custom,💬 Ai平台`；注入**幂等**（v1.1.6 前重复刷新可能叠加多条）
+- **局域网 API 添加**：`POST /api/custom_rules` 追加规则并自动热重载，支持批量与删除（见 [状态页 API](#状态页-api)）
 
 **状态页**（`http://<NAS-IP>:9092`，fnOS 桌面入口）
-- **运行状态**：Clash API 在线 / 离线、内核版本、模式、节点数、规则数、订阅状态，每 5 秒刷新
-- **内核热更新**（v1.1.2+）：点击「内核版本」→ 查询 GitHub 最新版 → 下载 → 解压校验 → 原子替换二进制 → 重启内核进程，无需重新发版；任一步失败都保留原内核，结果就地显示在版本号行
-- **面板版本与一键更新**（master 分支，尚未发布 Release）：显示 MetaCubeXD 面板版本（读面板 `/__version`），点击触发面板自更新（调面板 `POST /upgrade`），需配合 metacubexd-fnos 的更新接口
+- **运行状态**：Clash API 在线 / 离线、内核版本、面板版本、模式、节点数、规则数、订阅状态，每 5 秒刷新
+- **页面内自定义对话框**（v1.1.6+）：点击「内核版本」「面板版本」「订阅」后，确认、分步进度、结果都在页面内的模态框里完成，样式与页面一致；**不再出现浏览器原生弹窗**（fnOS 桌面里那种带「x.x.x.x:9092 上的嵌入式页面显示」标题的系统框）。支持 Esc 取消 / 回车确认 / 点遮罩关闭，任务进行中不可误关；失败时定位到具体步骤并说明「原配置 / 原内核未被改动」
+- **内核热更新**（v1.1.2+）：点击「内核版本」→ 查询 GitHub 最新版 → 下载 → 解压校验 → 原子替换二进制 → 重启内核进程，无需重新发版；任一步失败都保留原内核
+- **多架构热更新**（v1.1.6+）：按本机 `platform.machine()` 选择上游资产（x86_64→amd64、aarch64→arm64、armv7l→armv7/armv6、riscv64、loongarch64 等），上游没有适配包时在下载前就明确拒绝；可用 `MIHOMO_CORE_ARCH` 手工指定
+- **面板版本与一键更新**：显示 MetaCubeXD 面板版本（读面板 `/__version`），点击触发面板自更新（调面板 `POST /upgrade`），需配合 metacubexd-fnos 的更新接口
 - **面板引导**：底部给出 MetaCubeXD 下载入口，以及按 NAS 局域网 IP 生成的 API 地址，点击即可复制
+
+**命令行 `mihomoctl`**（v1.1.6+，随包附带）
+- **不依赖状态页在线**：在 NAS 上直接 import 状态页同一套引擎，也可 `--remote http://<NAS>:9092` 从其他机器操作
+- **体检**：`mihomoctl doctor` 一次列清内核 API / 端口 / 配置校验 / 订阅 / 规则依赖的策略组 / geo 数据 / 面板 / 磁盘 / 权限 / 上游版本，每项带修复建议
+- **覆盖日常操作**：状态、订阅读写与拉取、内核与面板更新、自定义规则增删、配置校验、日志过滤、生命周期控制、Clash API 直通
+- 详见 [命令行 mihomoctl](#命令行-mihomoctl)
 
 **合规**
 - 随包附带 mihomo 的 GPLv3 许可证全文，安装时显示协议并需同意
@@ -100,22 +111,26 @@
 
 卸载 / 重装后提示端口被占用（9090 / 7890 / 9092），说明有残留进程。SSH 到 NAS 执行：
 
-```bash
-# 杀掉残留 mihomo / 状态页进程
-pkill -9 -f mihomo
-pkill -9 -f status_server.py
+**先试应用自己的清理逻辑**（v1.1.6 起只清本应用进程，最安全）：
 
-# 强制释放端口（任选其一）
-fuser -k 9090/tcp 7890/tcp 9092/tcp    # 若系统有 fuser
-# 或用 lsof 找 PID 再 kill
-lsof -i :9090
+```bash
+/vol*/@appcenter/mihomo-core/cmd/main stop     # 或 mihomoctl doctor 看是谁占着端口
+```
+
+仍被占用时，**用 lsof 精确定位，不要用 `pkill -f mihomo`** —— 那会连带结束 NAS 上其他 mihomo / Clash 实例（别的应用、Docker 里的都可能中招）：
+
+```bash
+# 看端口被谁占用
+lsof -i :9090 -i :7890 -i :9092
+# 确认命令行确实是本应用（路径含 @appcenter/mihomo-core）再杀
+ps -p <PID> -o args=
 kill -9 <PID>
 
 # 确认端口已释放（应无输出）
 ss -tln | grep -E ':9090|:7890|:9092'
 ```
 
-卸载时应用已自动清理进程和端口；仍被占用多半是手动测试的残留。注意 `pkill -f mihomo` 会结束**所有**命令行含 mihomo 的进程，NAS 上还跑着其他 mihomo / Clash 实例时请改用 `lsof` 精确处理。
+卸载时应用已自动清理进程和端口；仍被占用多半是手动测试的残留，或端口被别的应用占用（`mihomoctl doctor` 会指出是哪一种）。
 
 </details>
 
@@ -159,24 +174,89 @@ DOMAIN-SUFFIX,example.com
 
 卸载应用不会删除数据目录；完全清除需手动删除该目录。更多说明与常见问题见 [使用说明](docs/USER-GUIDE.md)。
 
+## 命令行 mihomoctl
+
+`app/mihomoctl`（随安装包附带，仅用 Python 标准库）在 NAS 终端上管理内核、订阅、规则与更新。它**不需要状态页在线**：直接复用 `status_server.py` 里的同一套逻辑（原子写盘、`mihomo -t` 校验、失败回滚），因此不会出现「状态页挂了就没法修」的情况。
+
+```bash
+# 在 NAS 上（fnOS 的 SSH 终端），进入应用目录后：
+/path/to/@appcenter/mihomo-core/mihomoctl status        # 总览
+/path/to/@appcenter/mihomo-core/mihomoctl doctor        # 体检：一次看清哪里不对
+```
+
+> 用 `sudo -u mihomo-core` 或以应用用户执行，避免写不进数据目录。应用目录可从 `ls /vol*/@appcenter/` 找到；`cmd/main doctor` 也会转调它。
+
+| 命令 | 作用 |
+| --- | --- |
+| `status` | Clash API、内核 / 面板版本、模式、节点与规则数、订阅、平台、数据目录 |
+| `doctor` | 体检：进程 / 端口 / 配置校验 / 关键设置 / 订阅 / 规则策略组 / geo 数据 / 面板 / 磁盘与权限 / 残留临时文件 / 上游版本，每项带修复建议 |
+| `config test` | 用内核 `mihomo -t` 校验当前 `config.yaml` |
+| `config show` | 配置摘要（端口、`allow-lan`、节点 / 分组 / 规则 / provider 数量） |
+| `sub show` | 查看已配置的订阅名称与链接 |
+| `sub set <url> [名称]` | 写入订阅（校验 http/https，清洗空白）；`--restart` 立即拉取生效 |
+| `sub clear` | 清除订阅 |
+| `sub update` | 重新拉取订阅（校验通过才覆盖配置） |
+| `rules list` | 列出自定义规则 |
+| `rules add <规则>…` | 追加规则（裸域名自动补 `DOMAIN-SUFFIX,`），去重后热重载 |
+| `rules del <规则>…` | 删除规则 |
+| `rules set <规则>…` | 用给定列表覆盖全部规则 |
+| `rules file <路径\|->` | 从文件或 stdin 批量覆盖 |
+| `core check` | 只查上游最新版（含资产名与体积），不下载 |
+| `core update --yes` | 内核热更新（需 `--yes` 确认，会重启内核） |
+| `panel version` / `panel update --yes` | 面板版本 / 触发面板自更新 |
+| `logs [行数] [--grep 正则]` | 日志尾部，可按正则过滤 |
+| `start` / `stop` / `restart` / `status-svc` | 转调 `cmd/main` 生命周期（`stop` / `restart` 需 `--yes`） |
+| `api <路径> [方法] [JSON]` | 直通 Clash API，如 `api /proxies`、`api /configs PUT '{"path":"…"}'` |
+| `version` | 版本、路径、模式与配置 |
+
+**常用选项**：`--json` 机器可读输出（适合监控采集）、`--quiet` 精简、`--yes` 确认有中断风险的操作、`--timeout 秒`、`--remote http://<NAS>:9092` 走状态页 HTTP（在别的机器上操作 NAS）、`--key` API 密钥、`--data-dir` 覆盖数据目录、`--port` 状态页端口。
+
+**退出码**：`0` 成功 · `1` 失败 · `2` 用法错误 · `3` 连不上内核 / 状态页 · `4` 需要加 `--yes`。
+
+```bash
+mihomoctl doctor --json | jq '.findings[] | select(.level=="err")'
+mihomoctl --remote http://192.168.31.101:9092 status
+mihomoctl sub set "https://example.com/sub?token=xxx" "机场A" --restart
+mihomoctl rules add openai.com anthropic.com "IP-CIDR,1.2.3.0/24,DIRECT"
+mihomoctl core update --yes
+mihomoctl logs 300 --grep "error|fatal"
+```
+
 ## 状态页 API
 
-状态页服务（`app/status_server.py`，仅用 Python 标准库）监听 `0.0.0.0:9092`，除页面本身外提供以下接口，均返回 JSON：
+状态页服务（`app/status_server.py`，仅用 Python 标准库）监听 `0.0.0.0:9092`，除页面本身外提供以下接口，均返回 JSON。
+
+**会改状态的动作推荐用 POST**（v1.1.5 及更早文档里是 GET，GET 入口仍可用，只是响应多带一个 `deprecated` 字段）：
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/status` | 内核在线、版本、模式、节点数、规则数、订阅状态（`subscription_configured` / `subscription_name` / `sub_proxies` / `subscriptions`） |
-| GET | `/api/update_subscription` | 拉取订阅 → 改写端口与 `allow-lan` → 注入自定义规则 → 写 `config.yaml` → 热重载；返回 `{ok, message, nodes, reloaded}` |
-| GET | `/api/update_core` | 内核热更新；已是最新时返回 `{ok:true, uptodate:true}` |
-| GET | `/api/custom_rules` | 列出自定义规则 `{ok, rules[], count}` |
-| POST | `/api/custom_rules` | 添加规则 `{"rule":"example.ai"}`：不带类型前缀时自动补 `DOMAIN-SUFFIX,`，追加到 `custom-rules.txt` 并热重载 |
-| GET | `/api/panel_version` | 读 MetaCubeXD 面板版本（master 分支，尚未发布） |
-| POST | `/api/update_panel` | 触发 MetaCubeXD 面板更新（master 分支，尚未发布） |
+| GET | `/api/status` | 内核在线、版本、模式、节点数、规则数、订阅状态、`panel_version`、`custom_rules`、`arch`、`data_dir`、端口、`tasks`（各任务进度）、`auth` |
+| GET | `/api/health` | 轻量健康检查：应用版本、内核版本、面板版本、架构、是否需要密钥 |
+| POST | `/api/update_subscription` | 拉取订阅 → 强制端口与 `allow-lan` → 注入自定义规则 → `mihomo -t` 校验 → 原子写入 → 热重载；失败保留原配置 |
+| GET | `/api/core_check` | 只查上游最新版：`{ok, current, latest, tag, arch, asset, url, size, uptodate}` |
+| POST | `/api/update_core` | 内核热更新（**忽略请求体**，下载源只能由服务端查询）；已是最新返回 `{ok:true, uptodate:true}` |
+| POST | `/api/update_panel` | 触发 MetaCubeXD 面板更新 |
+| GET | `/api/task_status?name=core\|subscription\|panel` | 任务分步进度（`state` / `step` / `detail` / `steps`），供页面模态框轮询 |
+| GET | `/api/custom_rules` | 列出自定义规则 `{ok, rules[], count, path}` |
+| POST | `/api/custom_rules` | `{"rule":"example.ai"}` 或 `{"action":"add\|remove\|set","rules":[…]}`：自动规范化类型、去重、原子写入并热重载 |
+| DELETE | `/api/custom_rules?rule=example.ai` | 删除一条规则 |
+| GET | `/api/panel_version` | 读 MetaCubeXD 面板版本 |
+| POST | `/api/config_test` | 用内核校验当前 `config.yaml` |
+| GET | `/api/logs?tail=200` | 日志尾部（最多 2000 行 / 256KB） |
+
+**响应约定**：请求被受理就返回 200，业务成败看 JSON 里的 `ok`；只有忙（409）、未授权（401）、入参错误（400）、路径不存在（404）才用非 200，方便 `curl -f` 与监控脚本区分。
+
+**可选鉴权**：设置环境变量 `MIHOMO_STATUS_KEY` 后，所有会改状态的接口需要 `X-Api-Key` 请求头（或 `?key=`，状态页会自动从地址读取并带上）；只读接口保持开放。未授权返回 401，页面也会提示在地址后加 `?key=你的密钥`。
 
 ```bash
 curl -s -X POST http://<NAS-IP>:9092/api/custom_rules \
   -H "Content-Type: application/json" -d '{"rule":"example.ai"}'
-# → {"ok": true, "message": "规则已添加", "rule": "DOMAIN-SUFFIX,example.ai", "reloaded": true}
+# → {"ok": true, "message": "规则已添加", "applied": ["DOMAIN-SUFFIX,example.ai"], "count": 3, "reloaded": true}
+
+curl -s -X POST http://<NAS-IP>:9092/api/update_subscription | jq
+# → {"ok": true, "message": "机场A：订阅更新成功（128 个节点）", "nodes": 128, "reloaded": true}
+
+curl -s http://<NAS-IP>:9092/api/task_status?name=subscription | jq '.state,.step,.detail'
 ```
 
 ## 项目结构
@@ -184,23 +264,27 @@ curl -s -X POST http://<NAS-IP>:9092/api/custom_rules \
 ```
 mihomo-core-fnos/
 ├── app/                          打包进 app.tgz 的应用文件
-│   ├── status_server.py          状态页 + 局域网 API（:9092，订阅拉取、内核热更新、自定义规则）
+│   ├── status_server.py          状态页 + 局域网 API（:9092）；也是 mihomoctl 的引擎
+│   ├── mihomoctl                 命令行工具（状态 / 体检 / 订阅读写 / 更新 / 规则 / 校验 / 日志）
 │   ├── ui/config                 fnOS 桌面入口（iframe / url，指向 9092）
 │   └── GPL-3.0.txt               mihomo 许可证全文
 │                                 （mihomo、geoip.metadb、geosite.dat 不入库，构建时下载）
 ├── cmd/
-│   ├── main                      启动 / 停止 / 状态 / 重启，启动时拉取订阅
-│   ├── config_callback           应用设置保存 → 写 subscription_url
-│   └── install_* · upgrade_* · uninstall_* · config_init   其余生命周期钩子（进程与端口清理）
+│   ├── main                      start / stop / status / restart / reload / doctor / cli
+│   ├── config_callback           应用设置保存 → 校验并写 subscription_url → 后台拉取生效
+│   ├── upgrade_init              升级前停止（复用 cmd/main stop，只清本应用进程）
+│   ├── uninstall_callback        卸载清理（按 PID 文件 + 本应用路径精确清理，保留数据目录）
+│   └── install_* · config_init · uninstall_init · upgrade_callback   其余钩子
 ├── config/                       privilege（以 package 用户运行）· resource（数据共享目录）
 ├── wizard/config                 应用设置表单（订阅名称 / 订阅链接）
 ├── manifest                      fpk 清单（版本、架构、服务端口 9092）
 ├── scripts/gen_icon.py           生成 fnpack 必需的 ICON.PNG / ICON_256.PNG
 ├── custom-rules.txt              自定义规则示例（不打包）
+├── .gitattributes                强制 cmd / app / manifest 为 LF（CRLF 会让 NAS 报 bad interpreter）
 ├── docs/                         使用说明、测试报告、可行性报告、发布流程、论坛帖
 ├── .github/workflows/build-fpk.yml   在线打包（tag 触发，x86 / ARM × url / iframe）
 ├── CHANGELOG.md · LICENSE
-└── README.en.md                  英文说明（未随本次重写同步）
+└── README.en.md                  英文说明（未随本次改动同步）
 ```
 
 <details>
@@ -230,26 +314,57 @@ mihomo-core-fnos/
 ```bash
 python3 scripts/gen_icon.py .
 # ARM 构建先把 manifest 改为 arch = aarch64、platform = arm
+chmod +x cmd/* app/mihomoctl app/status_server.py   # fnpack 原样保留权限位
 fnpack build -d .       # 输出 mihomo-core.fpk
 ```
+
+**自测（提交前跑这个）**
+
+```bash
+python3 scripts/selftest.py            # 全部三套
+python3 scripts/selftest.py --only engine -v
+```
+
+离线运行、不联网、不需要 NAS：用假 GitHub / 假面板 / 假内核 / 假订阅源，覆盖订阅改写与校验闸门、原子写盘与回滚、规则注入幂等、内核热更新各失败分支、任务互斥、接口状态码与鉴权、页面不含原生弹窗、CLI 本地与远程模式及退出码。`.github/workflows/tests.yml` 在 x86 与 ARM 两个 runner 上跑同一套检查。
 
 **版本号**
 
 版本号出现在三处：`manifest`（`version`）、`app/status_server.py`（`MIHOMO_APP_VERSION` 默认值）、`cmd/main`（`MIHOMO_APP_VERSION:-` 默认值）。在线构建只改 `manifest`，状态页显示的版本来自后两处，发版前需手动同步。早期在 NAS 上手工打包的流程与部署注意事项见 [docs/RELEASE.md](docs/RELEASE.md)。
 
-**状态页环境变量**：`MIHOMO_STATUS_PORT`（默认 9092）、`MIHOMO_CLASH_API`（默认 `http://127.0.0.1:9090`）、`MIHOMO_PANEL_API`（默认 `http://127.0.0.1:9091`）、`MIHOMO_APP_VERSION`、`MIHOMO_DATA_DIR`（`cmd/main` 会传入 `TRIM_PKGVAR`）。
+**换行符**：`cmd/*` 与 `app/*.py`、`manifest` 必须是 **LF**（`.gitattributes` 已锁定）。Windows 上 `core.autocrlf=true` 检出带 CRLF 会让 NAS 报 `/bin/bash^M: bad interpreter`。
+
+**环境变量**（全部可选，`cmd/main` 会自动传给状态页）
+
+| 变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `MIHOMO_STATUS_PORT` | `9092` | 状态页端口 |
+| `MIHOMO_PROXY_PORT` | `7890` | 混合代理端口（订阅改写按此值强制） |
+| `MIHOMO_API_PORT` | `9090` | Clash API 端口 |
+| `MIHOMO_CLASH_API` | `http://127.0.0.1:9090` | Clash API 完整地址 |
+| `MIHOMO_PANEL_API` | `http://127.0.0.1:9091` | MetaCubeXD 面板地址 |
+| `MIHOMO_DATA_DIR` | 由脚本位置推导 | 数据目录（`cmd/main` 传 `TRIM_PKGVAR`） |
+| `MIHOMO_APP_VERSION` | `1.1.6` | 状态页显示的应用版本 |
+| `MIHOMO_STATUS_KEY` | 空（不鉴权） | 设置后写操作需带 `X-Api-Key` |
+| `MIHOMO_SKIP_CONFIG_TEST` | 空 | 设为 `1` 跳过 `mihomo -t` 校验（仅排障逃生用） |
+| `MIHOMO_CORE_ARCH` | 按 `platform.machine()` | 手工指定内核热更新的资产架构 |
+| `MIHOMO_REPO` | `MetaCubeX/mihomo` | 热更新查询的上游仓库 |
+| `MIHOMO_GITHUB_API` / `MIHOMO_GITHUB_BASE` | 官方地址 | 指向 GitHub 镜像 |
+| `MIHOMO_CMD_TIMEOUT` / `MIHOMO_START_WAIT` | `8` / `40` | `cmd/main` 单次命令超时 / 就绪等待秒数 |
 
 </details>
 
 ## 已知限制
 
-- **v1.1.4 需要先配置订阅**：安装包未附带默认 `config.yaml`，不配订阅时 9090 不开放、代理只监听本机
-- **订阅必须是 Clash / mihomo YAML**，且配置了订阅后每次启动都会整份重写 `config.yaml`；7890 / 9090 / 9092 端口不可改
-- **自定义规则依赖 `💬 Ai平台` 策略组**：订阅中没有同名 proxy-group 时，注入规则后配置无法加载
-- **内核热更新目前只下载 amd64 内核**：ARM 设备上会在「解压 / 校验」步骤失败（原内核保留，不受影响）；热更新需要 NAS 能直连 GitHub，下载偶发中断时重试即可
+- **v1.1.4 起需要先配置订阅**：安装包未附带默认 `config.yaml`，不配订阅时 9090 不开放、代理只监听本机
+- **订阅必须是 Clash / mihomo YAML**：Base64 节点列表、HTML 登录页、JSON 都会被拒绝并给出原因；配置了订阅后每次启动 / 手动获取都会整份重写 `config.yaml`（需要长期保留的规则写 `custom-rules.txt`）
+- **端口固定为 7890 / 9090 / 9092**：订阅拉取会强制改写这几项，直接编辑 `config.yaml` 里的端口会在下次更新时被覆盖。确需改端口，用环境变量 `MIHOMO_PROXY_PORT` / `MIHOMO_API_PORT` / `MIHOMO_STATUS_PORT`（`cmd/main` 与状态页都按它们检测），不要改配置文件
+- **自定义规则依赖 `💬 Ai平台` 策略组**：订阅里没有同名 proxy-group 时，注入规则后的配置无法加载。v1.1.6 起这类问题会在 `mihomo -t` 校验阶段被拦下并明确报错，**原配置保持不变**（此前是写进去之后内核加载失败）
+- **内核热更新需要能访问 GitHub**：查询用 `api.github.com`（偶发 403 限流，稍后重试），下载失败会保留原内核。可用 `MIHOMO_GITHUB_API` / `MIHOMO_GITHUB_BASE` 指向镜像；`MIHOMO_CORE_ARCH` 可手工指定资产架构
 - **升级 fpk 会把内核还原为打包时的版本**：热更新适用于两次发版之间跟进上游
-- **状态页与局域网 API 无鉴权**（监听 `0.0.0.0:9092`，可触发内核更新、添加规则）；Clash API 是否有 `secret` 取决于订阅内容。请勿暴露到公网
-- 点击「内核版本」更新时会重启内核，代理会中断几秒
+- **状态页与局域网 API 默认无鉴权**（监听 `0.0.0.0:9092`，可触发内核更新、添加规则）。v1.1.6 起可设置 `MIHOMO_STATUS_KEY` 要求写操作带密钥（只读接口仍开放，便于监控采集）。Clash API 是否有 `secret` 取决于订阅内容。**无论如何都不要暴露到公网**
+- 内核热更新最后一步会重启内核，代理中断几秒（对话框里会先说明）；面板更新不重启内核
+- 状态页对 `config.yaml` 的解析是文本级的（正则改写顶层键、统计 `- name:`），不是完整 YAML 解析：订阅里把 `proxies` 写在 `proxy-providers` 里、或用 YAML 锚点复用节点时，「节点数」可能偏小，以 MetaCubeXD 面板显示为准
+- `mihomoctl` 的订阅写入、规则覆盖、生命周期控制需要**在 NAS 上以应用用户运行**（本地模式）；`--remote` 模式下这些会受 API 密钥约束
 
 ## 文档
 

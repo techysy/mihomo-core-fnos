@@ -1,29 +1,76 @@
 #!/bin/bash
 # 应用设置保存时执行（App Center 设置界面）
 # 订阅名称/链接通过环境变量 subscription_name / subscription_url 传入
+# v1.1.6 — 入参校验 + 原子写入 + 保存后立即生效（走 mihomoctl，失败不影响保存）
 set -uo pipefail
 
 APP_NAME="${TRIM_APPNAME:-mihomo-core}"
+APP_DIR="${TRIM_APPDEST:-/var/apps/${APP_NAME}}"
 DATA_DIR="${TRIM_PKGVAR:-/vol4/@appdata/${APP_NAME}}"
 CORE_CONFIG="${DATA_DIR}/config.yaml"
 LOG="${DATA_DIR}/mihomo.log"
+CTL_BIN="${APP_DIR}/mihomoctl"
 
-mkdir -p "${DATA_DIR}"
+mkdir -p "${DATA_DIR}" 2>/dev/null || true
+log() { echo "[$(date '+%F %T')] $*" >>"${LOG}" 2>/dev/null || true; }
+
+[ -f "${CTL_BIN}" ] || CTL_BIN="${APP_DIR}/target/mihomoctl"
+
 SUB_NAME="${subscription_name:-}"
 SUB_URL="${subscription_url:-}"
 
-# 保存订阅配置（供 cmd/main ensure_config 使用）：格式 "名称|链接"
+# 去掉首尾空白与 CR（表单可能带 \r）
+SUB_NAME=$(printf '%s' "${SUB_NAME}" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+SUB_URL=$(printf '%s' "${SUB_URL}" | tr -d '\r' | sed 's/[[:space:]]//g')
+
+write_file() {
+    # 原子写入：临时文件 + mv
+    local path="$1" content="$2" tmp
+    tmp="${path}.tmp.$$"
+    printf '%s\n' "${content}" >"${tmp}" 2>/dev/null || return 1
+    mv -f "${tmp}" "${path}" 2>/dev/null || { rm -f "${tmp}" 2>/dev/null; return 1; }
+    return 0
+}
+
 if [ -n "${SUB_URL}" ]; then
+    case "${SUB_URL}" in
+        http://*|https://*) ;;
+        *)
+            log "config_callback: 订阅链接格式非法，已忽略（需 http/https 开头）: ${SUB_URL}"
+            echo "WARN: 订阅链接需以 http:// 或 https:// 开头，本次未保存" >&2
+            exit 0
+            ;;
+    esac
+    if [ "${#SUB_URL}" -gt 2000 ]; then
+        log "config_callback: 订阅链接过长（${#SUB_URL}），已忽略"
+        echo "WARN: 订阅链接过长，本次未保存" >&2
+        exit 0
+    fi
+    # 名称里不允许出现 | 与换行（存储格式用 | 分隔）
+    SUB_NAME=$(printf '%s' "${SUB_NAME}" | tr -d '|\\\r\n' | cut -c1-40)
     if [ -n "${SUB_NAME}" ]; then
-        echo "${SUB_NAME}|${SUB_URL}" > "${DATA_DIR}/subscription_url"
-        echo "[$(date '+%F %T')] config_callback: subscription set (${SUB_NAME})" >> "${LOG}"
+        write_file "${DATA_DIR}/subscription_url" "${SUB_NAME}|${SUB_URL}" || \
+            log "config_callback: 写入 subscription_url 失败"
+        log "config_callback: subscription set (${SUB_NAME})"
     else
-        echo "${SUB_URL}" > "${DATA_DIR}/subscription_url"
-        echo "[$(date '+%F %T')] config_callback: subscription set" >> "${LOG}"
+        write_file "${DATA_DIR}/subscription_url" "${SUB_URL}" || \
+            log "config_callback: 写入 subscription_url 失败"
+        log "config_callback: subscription set"
+    fi
+    # 保存后立即拉取 + 热重载（mihomoctl 内含校验，坏配置不会覆盖现有配置）。
+    # 放后台执行：订阅源慢时不能卡住 App Center 的保存动作。
+    if command -v python3 >/dev/null 2>&1 && [ -f "${CTL_BIN}" ]; then
+        (
+            python3 "${CTL_BIN}" --data-dir "${DATA_DIR}" --quiet sub update >>"${LOG}" 2>&1
+            log "config_callback: background sub update rc=$?"
+        ) &
+        disown 2>/dev/null || true
+        log "config_callback: 已提交后台订阅拉取（pid $!）"
+    else
+        log "config_callback: mihomoctl 不可用，下次启动时生效"
     fi
 else
-    # 留空则清空订阅
-    rm -f "${DATA_DIR}/subscription_url"
-    echo "[$(date '+%F %T')] config_callback: subscription cleared" >> "${LOG}"
+    rm -f "${DATA_DIR}/subscription_url" 2>/dev/null || true
+    log "config_callback: subscription cleared"
 fi
 exit 0

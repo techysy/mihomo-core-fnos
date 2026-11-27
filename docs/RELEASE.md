@@ -37,9 +37,16 @@ sed -i 's/MIHOMO_APP_VERSION:-1.0.3/MIHOMO_APP_VERSION:-1.0.4/g' cmd/main
 
 ### 3. 同步到 101 构建目录
 ```bash
-tar czf - cmd app manifest wizard config LICENSE GPL-3.0.txt scripts/build.sh 2>/dev/null | \
-  ssh yangyu@192.168.31.101 "cd '/vol1/1000/fnOS App/build/mihomo-core-fnos/' && tar xzf - && chmod +x cmd/* app/*.py"
+tar czf - cmd app manifest wizard config LICENSE scripts | \
+  ssh yangyu@192.168.31.101 "cd '/vol1/1000/fnOS App/build/mihomo-core-fnos/' && tar xzf - && chmod +x cmd/* app/mihomoctl app/status_server.py"
 ```
+
+> ⚠️ 这条命令**不要加** `2>/dev/null`：旧写法把「文件不存在」一起吞掉了。仓库里并没有根目录的 `GPL-3.0.txt` 与 `scripts/build.sh`（许可证在 `app/GPL-3.0.txt`，随 `app` 一起传），旧命令其实一直在静默少传文件。
+> ⚠️ `app/mihomoctl` **没有 `.py` 后缀**，`chmod +x app/*.py` 匹配不到它。漏掉这一步会导致打包出来的 CLI 不可执行（fnpack 原样保留权限位）。
+> ⚠️ 换行符必须是 **LF**：CRLF 会让 NAS 报 `/bin/bash^M: bad interpreter`、Python 侧语法错误。仓库已加 `.gitattributes` 锁定，CI 也有检查；手工同步时若用 Windows 侧工具改过文件，先跑：
+> ```bash
+> python3 -c "import pathlib,sys; t=[p for p in list(pathlib.Path('.').glob('cmd/*'))+[pathlib.Path('app/mihomoctl'),pathlib.Path('app/status_server.py'),pathlib.Path('manifest')]]; bad=[str(p) for p in t if p.is_file() and b'\r' in p.read_bytes()]; print('CRLF:', bad or 'none'); sys.exit(1 if bad else 0)"
+> ```
 
 ### 4. 打包双版本（url + iframe）
 在 101 构建目录：
@@ -84,7 +91,13 @@ TRIM_CLI_SESSION_STORAGE=file /tmp/trim-cli --host localhost --port 5666 --schem
 TRIM_CLI_SESSION_STORAGE=file /tmp/trim-cli --host localhost --port 5666 --scheme ws --allow-insecure-ws app install-fpk --remote-path '<fpk路径>' --volume-id 4 --accept-license --yes
 ```
 
-> 直接 `cmd/main` 手动启动会因未传 `TRIM_APPDEST` 用错 APP_DIR（`/var/apps/mihomo-core` 而非 `/vol4/@appcenter/mihomo-core`），导致找不到二进制——**不要手动跑 cmd/main**。
+> 手动跑 `cmd/main` 时**必须**带上 `TRIM_APPDEST` / `TRIM_PKGVAR` / `TRIM_APPNAME`，否则会落到默认值 `/var/apps/mihomo-core`（而非 `/vol4/@appcenter/mihomo-core`）导致找不到二进制：
+> ```bash
+> TRIM_APPDEST=/vol4/@appcenter/mihomo-core TRIM_PKGVAR=/vol4/@appdata/mihomo-core \
+>   /vol4/@appcenter/mihomo-core/cmd/main status
+> ```
+> 排查问题更省事的方式是用 CLI（它自己会按脚本位置推导数据目录）：
+> `/vol4/@appcenter/mihomo-core/mihomoctl doctor`
 
 ---
 

@@ -1,32 +1,67 @@
 #!/bin/bash
-# upgrade_init — 升级前：停止旧进程
+# upgrade_init — 升级前停止旧进程
+# v1.1.6 — 改为复用 cmd/main stop（统一逻辑），并修正原先
+#          pkill -f "status_server" / "${APP_NAME}/mihomo" 会误伤同机其他实例的问题。
+set -uo pipefail
+
 APP_NAME="${TRIM_APPNAME:-mihomo-core}"
+APP_DIR="${TRIM_APPDEST:-/var/apps/${APP_NAME}}"
 DATA_DIR="${TRIM_PKGVAR:-/vol4/@appdata/${APP_NAME}}"
 LOG="${DATA_DIR}/mihomo.log"
+
 mkdir -p "${DATA_DIR}" 2>/dev/null || true
-echo "[$(date '+%F %T')] upgrade_init: starting" >> "${LOG}" 2>/dev/null || true
-# 杀掉旧进程（优雅停止）
-PID_FILE="${DATA_DIR}/mihomo.pid"
-if [ -f "${PID_FILE}" ]; then
-    pid=$(cat "${PID_FILE}" 2>/dev/null) || true
-    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
-        kill "${pid}" 2>/dev/null || true
-        sleep 1
-        kill -9 "${pid}" 2>/dev/null || true
+log() { echo "[$(date '+%F %T')] $*" >>"${LOG}" 2>/dev/null || true; }
+
+log "upgrade_init: starting"
+
+MAIN_SH=""
+for cand in "${APP_DIR}/main" "${APP_DIR}/target/main" "/var/apps/${APP_NAME}/main" \
+            "/var/apps/${APP_NAME}/target/main" "/tmp/${APP_NAME}/cmd/main"; do
+    [ -f "${cand}" ] && { MAIN_SH="${cand}"; break; }
+done
+
+if [ -n "${MAIN_SH}" ]; then
+    log "upgrade_init: 复用 ${MAIN_SH} stop"
+    bash "${MAIN_SH}" stop >>"${LOG}" 2>/dev/null || true
+else
+    log "upgrade_init: 未找到 cmd/main，按 PID 文件精确停止"
+    for pf in "${DATA_DIR}/mihomo.pid" "${DATA_DIR}/status.pid"; do
+        [ -f "${pf}" ] || continue
+        pid=$(cat "${pf}" 2>/dev/null | tr -dc '0-9') || true
+        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+            kill "${pid}" 2>/dev/null || true
+            for _ in 1 2 3; do
+                kill -0 "${pid}" 2>/dev/null || break
+                sleep 1
+            done
+            kill -9 "${pid}" 2>/dev/null || true
+        fi
+        rm -f "${pf}" 2>/dev/null || true
+    done
+    # 兜底：只按本应用路径匹配，绝不按进程名全局杀
+    if [ -d /proc ]; then
+        for p in /proc/[0-9]*; do
+            [ -r "${p}/cmdline" ] || continue
+            cmd=$(tr '\0' ' ' <"${p}/cmdline" 2>/dev/null) || continue
+            case "${cmd}" in
+                *upgrade_init*|*"@appcenter/${APP_NAME}/mihomo "*|*"@appcenter/${APP_NAME}/target/mihomo "*|*"${APP_NAME}/status_server.py"*)
+                    pid=${p#/proc/}
+                    [ "${pid}" = "$$" ] && continue
+                    log "upgrade_init: kill residual pid ${pid}"
+                    kill -9 "${pid}" 2>/dev/null || true ;;
+            esac
+        done
+    elif command -v pgrep >/dev/null 2>&1; then
+        for pat in "@appcenter/${APP_NAME}/mihomo" "${APP_NAME}/status_server.py"; do
+            for pid in $(pgrep -f -- "${pat}" 2>/dev/null); do
+                case "${pid}" in ''|*[!0-9]*) continue ;; esac
+                [ "${pid}" = "$$" ] && continue
+                kill -9 "${pid}" 2>/dev/null || true
+            done
+        done
     fi
-    rm -f "${PID_FILE}" 2>/dev/null || true
 fi
-pkill -9 -f "${APP_NAME}/mihomo" 2>/dev/null || true
-# 清理状态页
-STATUS_PID="${DATA_DIR}/status.pid"
-if [ -f "${STATUS_PID}" ]; then
-    spid=$(cat "${STATUS_PID}" 2>/dev/null) || true
-    if [ -n "${spid}" ]; then
-        kill "${spid}" 2>/dev/null || true
-        kill -9 "${spid}" 2>/dev/null || true
-    fi
-    rm -f "${STATUS_PID}" 2>/dev/null || true
-fi
-pkill -9 -f "status_server" 2>/dev/null || true
-echo "[$(date '+%F %T')] upgrade_init: done" >> "${LOG}" 2>/dev/null || true
+
+rm -rf "${DATA_DIR}/lifecycle.lock.d" "${DATA_DIR}/lifecycle.lock" 2>/dev/null || true
+log "upgrade_init: done"
 exit 0

@@ -1,0 +1,1039 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""mihomoctl — mihomo-core 命令行工具（仅标准库）
+
+在 NAS 上直接管理内核、订阅、自定义规则、配置校验与更新，不依赖状态页在线：
+优先 import 同目录的 status_server.py 复用同一套「引擎」函数（原子写盘 + 校验 + 回滚），
+import 失败或指定 --remote 时改走状态页 HTTP API。
+
+    mihomoctl status                 总览
+    mihomoctl doctor                 体检（进程 / 端口 / 配置 / 文件 / 网络）
+    mihomoctl config test            校验当前 config.yaml
+    mihomoctl sub update             重新拉取订阅（校验通过才落盘）
+    mihomoctl core check             只查上游最新版本
+    mihomoctl core update --yes      热更新内核
+    mihomoctl rules add example.ai   追加自定义规则
+    mihomoctl logs 80 --grep ERROR
+
+退出码：0 成功 · 1 失败 · 2 用法错误 · 3 无法连接内核/API · 4 需要 --yes 确认
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+# NAS 上常见 LANG=C/POSIX：中文输出会抛 UnicodeEncodeError 让 CLI 直接崩掉。
+# 统一按 UTF-8 输出（重定向到管道时也是 UTF-8），无法编码的字符降级替换。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_UNREACH, EXIT_CONFIRM = 0, 1, 2, 3, 4
+
+# 引擎（status_server 的模块级函数）；不可用时退回 HTTP
+ENGINE = None
+ENGINE_ERR = ""
+try:
+    import status_server as ENGINE  # noqa: F401
+except Exception as e:  # pragma: no cover
+    ENGINE_ERR = "%s: %s" % (type(e).__name__, e)
+
+
+# ─────────────────────────────────────────────────────────────────
+# 小工具
+# ─────────────────────────────────────────────────────────────────
+class Ui(object):
+    def __init__(self, quiet=False, color=None):
+        self.quiet = quiet
+        if color is None:
+            color = sys.stdout.isatty() and os.environ.get("TERM") not in (None, "dumb")
+            if os.name == "nt":
+                color = False
+        self.color = color
+
+    def c(self, code, text):
+        if not self.color:
+            return text
+        return "\033[%sm%s\033[0m" % (code, text)
+
+    def ok(self, t):
+        return self.c("32", t)
+
+    def bad(self, t):
+        return self.c("31", t)
+
+    def warn(self, t):
+        return self.c("33", t)
+
+    def dim(self, t):
+        return self.c("2", t)
+
+    def bold(self, t):
+        return self.c("1", t)
+
+    def say(self, *a):
+        if not self.quiet:
+            print(" ".join(str(x) for x in a))
+
+    def kv(self, k, v, width=14):
+        self.say("  %s  %s" % (k.ljust(width), v))
+
+
+def die(msg, code=EXIT_FAIL):
+    print("错误: %s" % msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def info(msg):
+    print(msg)
+
+
+def human(n):
+    try:
+        n = float(n)
+    except Exception:
+        return str(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return ("%d%s" % (n, unit)) if unit == "B" else ("%.1f%s" % (n, unit))
+        n /= 1024.0
+    return "%dB" % int(n)
+
+
+def read_text(path, limit=None):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(limit) if limit else f.read()
+    except Exception:
+        return ""
+
+
+def count_top_nodes(text):
+    """统计顶层 proxies: 段的节点数（不含 proxy-groups）。"""
+    in_block, n = False, 0
+    for ln in text.splitlines():
+        if ln.startswith("proxies:"):
+            in_block = True
+            continue
+        if in_block:
+            if ln and not ln[0].isspace() and not ln.lstrip().startswith("#"):
+                break
+            if re.match(r"^\s*-\s*name:", ln):
+                n += 1
+    return n
+
+
+def port_listening(port, host="127.0.0.1", timeout=1.0):
+    import socket
+    try:
+        s = socket.create_connection((host, int(port)), timeout=timeout)
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+def _disk_free(path):
+    """可用字节数；平台不支持时返回 None。"""
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize
+    except AttributeError:
+        try:
+            import shutil
+            return shutil.disk_usage(path).free
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+# ─────────────────────────────────────────────────────────────────
+# 引擎适配：本地 import 或远程 HTTP
+# ─────────────────────────────────────────────────────────────────
+class Backend(object):
+    """把「订阅 / 内核 / 面板 / 规则」操作统一成本地或远程两种实现。"""
+
+    def __init__(self, args, ui):
+        self.ui = ui
+        self.remote = (args.remote or "").rstrip("/")
+        self.timeout = args.timeout
+        self.key = args.key or os.environ.get("MIHOMO_STATUS_KEY", "")
+        self.local = None
+        self.mode = "remote"
+        if ENGINE and not self.remote:
+            self.local = ENGINE
+            self.mode = "local"
+            if args.data_dir:
+                self._relocate(args.data_dir)
+        elif args.data_dir and not self.remote:
+            die("--data-dir 需要能 import status_server.py（%s）" % (ENGINE_ERR or "未找到模块"))
+        if self.mode == "remote":
+            self.remote = self.remote or "http://127.0.0.1:%s" % (
+                args.port or os.environ.get("MIHOMO_STATUS_PORT", "9092"))
+
+    def _relocate(self, data_dir):
+        e = self.local
+        e.DATA_DIR = data_dir
+        e.CONFIG_PATH = os.path.join(data_dir, "config.yaml")
+        e.CUSTOM_RULES_PATH = os.path.join(data_dir, "custom-rules.txt")
+        e.SUBSCRIPTION_PATH = os.path.join(data_dir, "subscription_url")
+        e.LOG_PATH = os.path.join(data_dir, "mihomo.log")
+
+    # ── 通用 HTTP ──
+    def _req(self, path, method="GET", payload=None, timeout=None, soft=False):
+        url = self.remote + path
+        body = json.dumps(payload).encode() if payload is not None else None
+        hdr = {"User-Agent": "mihomoctl", "Accept": "application/json"}
+        if body:
+            hdr["Content-Type"] = "application/json"
+        if self.key:
+            hdr["X-Api-Key"] = self.key
+        try:
+            req = urllib.request.Request(url, data=body, headers=hdr, method=method)
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+                raw = r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace")
+        except Exception as e:
+            if soft:
+                return {"ok": False, "unreachable": True,
+                        "message": "无法连接状态页 %s（%s）" % (url, e)}
+            die("无法连接状态页 %s（%s）。可在 NAS 上直接运行本工具（免网络），"
+                "或用 --remote 指定地址" % (url, e), EXIT_UNREACH)
+        try:
+            return json.loads(raw)
+        except Exception:
+            if soft:
+                return {"ok": False, "message": "状态页返回非 JSON：%s" % raw[:120]}
+            die("状态页返回非 JSON（HTTP）：%s" % raw[:200])
+
+    # ── 状态 ──
+    def status(self, soft=False):
+        if self.local:
+            return self.local.status_payload()
+        return self._req("/api/status", soft=soft)
+
+    def health(self, soft=False):
+        if self.local:
+            return {"ok": True, "app_version": self.local.APP_VERSION,
+                    "core_version": self.local.api_version(),
+                    "panel_version": self.local.panel_version(),
+                    "arch": self.local.core_arch(), "auth": bool(self.local.API_KEY)}
+        return self._req("/api/health", soft=soft)
+
+    # ── 任务类操作（本地直接跑，远程轮询进度） ──
+    def _task(self, name, path, payload=None, method="POST"):
+        if self.local:
+            task = self.local.TASKS[name]
+            fn = {"subscription": self.local.do_update_subscription,
+                  "core": self.local.do_update_core,
+                  "panel": self.local.do_update_panel}[name]
+            if not task.try_start():
+                return {"ok": False, "busy": True,
+                        "message": "已有同名任务在运行（%s）" % name}
+            t0 = time.time()
+            last = [0]
+
+            def watch():
+                while task._running and time.time() - t0 < 900:
+                    if task.step != last[0]:
+                        last[0] = task.step
+                        label = task.steps[task.step] if 0 <= task.step < len(task.steps) else ""
+                        info("  %s %s" % (self.ui.dim("[%2d/%2d]" % (task.step + 1, len(task.steps))),
+                                          label + (" — " + task.detail if task.detail else "")))
+                    time.sleep(0.2)
+
+            import threading
+            th = threading.Thread(target=watch, daemon=True)
+            th.start()
+            try:
+                res = fn(task)
+            except Exception as e:
+                res = {"ok": False, "message": "内部错误 %s: %s" % (type(e).__name__, e)}
+            finally:
+                task.finish(bool(res.get("ok")), res.get("message", ""), res)
+                th.join(timeout=1)
+            return res
+        # 远程：先起任务再轮询进度
+        import threading
+        box = {}
+
+        def fire():
+            try:
+                box["res"] = self._req(path, method, payload, timeout=max(self.timeout, 320))
+            except SystemExit as e:
+                box["res"] = {"ok": False, "message": "状态页请求中断（exit %s）" % e.code}
+            except Exception as e:
+                box["res"] = {"ok": False, "message": "状态页请求异常: %s" % e}
+        th = threading.Thread(target=fire, daemon=True)
+        th.start()
+        seen = -1
+        while th.is_alive():
+            th.join(timeout=0.8)
+            try:
+                d = self._req("/api/task_status?name=" + name, timeout=5, soft=True)
+            except SystemExit:
+                continue
+            except Exception:
+                continue
+            if d.get("step") != seen:
+                seen = d.get("step", -1)
+                steps = d.get("steps") or []
+                if 0 <= seen < len(steps):
+                    info("  %s %s" % (self.ui.dim("[%2d/%2d]" % (seen + 1, len(steps))),
+                                      steps[seen] + (" — " + d.get("detail", "") if d.get("detail") else "")))
+        return box.get("res") or {"ok": False, "message": "状态页未返回结果"}
+
+    def update_subscription(self):
+        return self._task("subscription", "/api/update_subscription")
+
+    def core_check(self):
+        if self.local:
+            return self.local.do_core_check()
+        return self._req("/api/core_check")
+
+    def update_core(self):
+        # 服务端只接受自己查询到的下载源，请求体被忽略
+        return self._task("core", "/api/update_core")
+
+    def update_panel(self):
+        return self._task("panel", "/api/update_panel")
+
+    def panel_version(self):
+        if self.local:
+            return self.local.panel_version()
+        d = self._req("/api/panel_version")
+        return d.get("version", "") if d.get("ok") else ""
+
+    def rules(self):
+        if self.local:
+            return {"ok": True, "rules": self.local.read_rules(),
+                    "path": self.local.CUSTOM_RULES_PATH}
+        return self._req("/api/custom_rules")
+
+    def rules_apply(self, action, items):
+        if self.local:
+            result, _code = self.local.apply_custom_rules(action, items)
+            return result
+        return self._req("/api/custom_rules", "POST", {"action": action, "rules": items})
+
+    def config_test(self):
+        if self.local:
+            ok, why = self.local.run_config_test(self.local.CONFIG_PATH)
+            return {"ok": ok, "message": why, "path": self.local.CONFIG_PATH}
+        return self._req("/api/config_test", "POST")
+
+    def logs(self, n, grep=None):
+        if self.local:
+            d = self.local.tail_log(n)
+        else:
+            d = self._req("/api/logs?tail=%d" % n)
+        lines = d.get("lines") or []
+        if grep:
+            pat = re.compile(grep, re.I)
+            lines = [l for l in lines if pat.search(l)]
+        return {"ok": d.get("ok", True), "lines": lines, "path": d.get("path", ""),
+                "message": d.get("message", ""), "truncated": d.get("truncated", False)}
+
+
+# ─────────────────────────────────────────────────────────────────
+# 命令实现
+# ─────────────────────────────────────────────────────────────────
+def cmd_status(be, ui, args):
+    d = be.status(soft=True) if be.mode == "remote" else be.status()
+    if d.get("unreachable"):
+        die("%s\n下一步：在 NAS 上直接运行 mihomoctl（本地模式），或先启动应用" % d["message"],
+            EXIT_UNREACH)
+    api_port = d.get("api_port") or 9090
+    if args.json:
+        print(json.dumps(d, ensure_ascii=False, indent=2))
+        return EXIT_OK if d.get("ok") else EXIT_UNREACH
+    core = ui.ok("在线") if d.get("ok") else ui.bad("离线")
+    ui.say(ui.bold("mihomo-core 状态"))
+    ui.kv("Clash API", ":%s %s" % (api_port, core))
+    ui.kv("内核版本", ("v%s" % d["version"]) if d.get("version") else "—")
+    ui.kv("模式", d.get("mode") or "—")
+    ui.kv("节点数", d.get("proxies") if d.get("ok") else "—")
+    ui.kv("规则数", d.get("rules") if d.get("ok") else "—")
+    ui.kv("面板版本", "v%s" % d["panel_version"] if d.get("panel_version") else ui.warn("未检测到"))
+    if d.get("subscription_configured"):
+        n = d.get("sub_proxies") or 0
+        txt = "%s · %s" % (d.get("subscription_name") or "订阅",
+                           ui.ok("已启用（%d 节点）" % n) if n else ui.warn("未获取到节点"))
+    else:
+        txt = ui.dim("未配置")
+    ui.kv("订阅", txt)
+    ui.kv("自定义规则", "%d 条" % d.get("custom_rules", 0))
+    ui.kv("代理端口", d.get("proxy_port") or 7890)
+    ui.kv("平台", d.get("arch") or "?")
+    running = [k for k, v in (d.get("tasks") or {}).items() if v.get("running")]
+    if running:
+        ui.kv("进行中任务", ui.warn(", ".join(running)))
+    ui.kv("数据目录", d.get("data_dir") or "—")
+    return EXIT_OK if d.get("ok") else EXIT_UNREACH
+
+
+def cmd_doctor(be, ui, args):
+    """体检：把「为什么不能用」一次说清楚。"""
+    findings = []   # (level, title, detail, hint)
+    L_OK, L_WARN, L_ERR = "ok", "warn", "err"
+
+    d = be.status()
+    core_bin = d.get("core_binary") or ""
+    data_dir = d.get("data_dir") or ""
+    api_port = int(d.get("api_port") or 9090)
+    proxy_port = int(d.get("proxy_port") or 7890)
+    # 远程模式时，端口探测要打到对端主机 / 对端状态页端口上
+    host, status_port = "127.0.0.1", int(args.port or d.get("status_port") or 9092)
+    if be.mode == "remote":
+        try:
+            pr = urllib.parse.urlparse(be.remote)
+            host = pr.hostname or "127.0.0.1"
+            if pr.port:
+                status_port = int(pr.port)
+        except Exception:
+            pass
+    else:
+        try:
+            status_port = int(be.local.PORT) if be.local and not args.port else status_port
+        except Exception:
+            pass
+
+    def port_open(p):
+        try:
+            return port_listening(p, host)
+        except Exception:
+            return False
+
+    # 1) 内核进程 / API
+    if d.get("ok"):
+        findings.append((L_OK, "Clash API :%s" % api_port, "在线，内核 v%s" % d.get("version"), ""))
+    elif port_open(api_port):
+        findings.append((L_WARN, "Clash API :%s" % api_port, "端口在监听但 /version 无响应",
+                         "内核可能正在重启，稍后重试；或 mihomoctl logs 100"))
+    else:
+        findings.append((L_ERR, "Clash API :%s" % api_port, "无响应",
+                         "bash <应用目录>/cmd/main start；或查看 mihomo.log"))
+    if not port_open(proxy_port):
+        findings.append((L_WARN, "代理端口 :%s" % proxy_port, "未监听",
+                         "订阅/配置里 mixed-port 需为 %s（拉取订阅会自动改写）" % proxy_port))
+    else:
+        findings.append((L_OK, "代理端口 :%s" % proxy_port, "监听中", ""))
+    if not port_open(status_port):
+        findings.append((L_WARN, "状态页 :%s" % status_port, "未监听",
+                         "bash <应用目录>/cmd/main start"))
+    else:
+        findings.append((L_OK, "状态页 :%s" % status_port, "监听中", ""))
+
+    # 2) 内核二进制
+    if core_bin:
+        findings.append((L_OK, "内核二进制", core_bin, ""))
+    else:
+        findings.append((L_ERR, "内核二进制", "未找到 app/mihomo",
+                         "安装包不完整，或 TRIM_APPDEST 指向异常目录"))
+
+    # 3) 配置文件：本地读全文，两种模式都走 config_test（远程由 NAS 侧校验）
+    cfg = os.path.join(data_dir, "config.yaml") if data_dir else ""
+    cfg_text = read_text(cfg, 400000) if (cfg and be.local) else ""
+    if be.local and cfg:
+        if not os.path.isfile(cfg):
+            findings.append((L_ERR, "config.yaml", "不存在（%s）" % cfg,
+                             "mihomoctl sub set <订阅链接> 然后 mihomoctl sub update"))
+        elif os.path.getsize(cfg) == 0:
+            findings.append((L_ERR, "config.yaml", "空文件", "mihomoctl sub update 重新生成"))
+    try:
+        ct = be.config_test()
+    except SystemExit:
+        ct = {"ok": False, "message": "状态页不可达"}
+    if ct.get("ok"):
+        detail = "校验通过"
+        if be.local and cfg and os.path.isfile(cfg):
+            detail = "%s · %d 行 · 校验通过" % (human(os.path.getsize(cfg)),
+                                              cfg_text.count("\n") + 1)
+        findings.append((L_OK, "config.yaml", detail, ""))
+    else:
+        findings.append((L_ERR, "config.yaml", "校验失败：%s" % ct.get("message", ""),
+                         "mihomoctl sub update 重新拉取，或删除 config.yaml 后重建"))
+
+    # 3b) 关键设置（本地能读到配置全文时才判定）
+    if cfg_text:
+        miss = []
+        for pat, label in ((r"(?m)^mixed-port:\s*%d\s*$" % proxy_port, "mixed-port: %s" % proxy_port),
+                           (r"(?m)^allow-lan:\s*true\s*$", "allow-lan: true"),
+                           (r"(?m)^external-controller:.*%d" % api_port,
+                            "external-controller: 0.0.0.0:%s" % api_port)):
+            if not re.search(pat, cfg_text):
+                miss.append(label)
+        if miss:
+            findings.append((L_WARN, "关键设置", "缺少 %s" % ", ".join(miss),
+                             "mihomoctl sub update 会强制补齐"))
+        if not re.search(r"(?m)^proxies:", cfg_text) and not re.search(r"(?m)^proxy-providers:", cfg_text):
+            findings.append((L_WARN, "节点来源", "配置中既无 proxies 也无 proxy-providers",
+                             "在应用设置里填订阅链接，或 mihomoctl sub set <url>"))
+
+    # 4) 订阅
+    if d.get("subscription_configured"):
+        n = d.get("sub_proxies") or 0
+        if n:
+            findings.append((L_OK, "订阅", "%s · %d 节点" % (d.get("subscription_name") or "已配置", n), ""))
+        else:
+            findings.append((L_WARN, "订阅", "已配置但没有节点", "mihomoctl sub update 重新拉取"))
+    else:
+        findings.append((L_WARN, "订阅", "未配置",
+                         "应用设置填写，或 mihomoctl sub set <url> [名称]"))
+
+    # 5) 自定义规则依赖的策略组
+    rules = (be.rules() or {}).get("rules") or []
+    if rules:
+        has_group = ("💬 Ai平台" in cfg_text) if cfg_text else None
+        if has_group is False:
+            findings.append((L_WARN, "自定义规则", "%d 条，但配置里没有「💬 Ai平台」策略组" % len(rules),
+                             "订阅缺少同名 proxy-group 会导致配置加载失败"))
+        else:
+            detail = "%d 条" % len(rules)
+            if has_group is None:
+                detail += "（未能读取配置确认策略组，请在 NAS 上跑本地模式）"
+            findings.append((L_OK, "自定义规则", detail, ""))
+
+    # 6) geo 数据（仅本地能查文件）
+    if be.local and data_dir:
+        for name in ("geoip.metadb", "geosite.dat"):
+            p = os.path.join(data_dir, name)
+            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                findings.append((L_OK, name, human(os.path.getsize(p)), ""))
+            else:
+                findings.append((L_WARN, name, "缺失",
+                                 "首次启动会尝试从公网下载，失败时规则命中会变慢"))
+
+    # 7) 面板
+    pv = d.get("panel_version") or ""
+    if pv:
+        findings.append((L_OK, "MetaCubeXD 面板", "v%s" % pv, ""))
+    elif port_open(9091):
+        findings.append((L_WARN, "MetaCubeXD 面板", ":9091 在监听但 /__version 无响应",
+                         "面板版本过旧，升级 metacubexd-fnos"))
+    else:
+        findings.append((L_WARN, "MetaCubeXD 面板", ":9091 未响应",
+                         "控制面板需安装 metacubexd-fnos"))
+
+    # 8) 磁盘 / 权限（仅本地）
+    if be.local and data_dir:
+        if not os.path.isdir(data_dir):
+            findings.append((L_ERR, "数据目录", "不存在：%s" % data_dir,
+                             "由 cmd/main 创建，或手动 mkdir -p"))
+        else:
+            free = _disk_free(data_dir)
+            if free is None:
+                findings.append((L_WARN, "数据目录可用空间", "当前平台无法查询",
+                                 "内核热更新需要约 100MB 余量"))
+            else:
+                enough = free > 200 * 1024 * 1024
+                findings.append((L_OK if enough else L_WARN,
+                                 "数据目录可用空间", human(free),
+                                 "" if enough else "内核热更新需要约 100MB 余量"))
+            if not os.access(data_dir, os.W_OK):
+                findings.append((L_ERR, "数据目录写权限", "当前用户不可写",
+                                 "以应用用户运行，或修正 @appdata 归属"))
+            for f in ("config.yaml", "custom-rules.txt", "subscription_url"):
+                p = os.path.join(data_dir, f)
+                if os.path.isfile(p) and not os.access(p, os.W_OK):
+                    findings.append((L_ERR, "文件写权限", "%s 不可写" % f,
+                                     "chown 给应用用户"))
+            for junk in sorted(x for x in os.listdir(data_dir)
+                               if x.endswith((".new", ".part", ".tmp")) or x.startswith(".")):
+                findings.append((L_WARN, "残留临时文件", junk,
+                                 "上次更新中断留下，可删除（不影响运行）"))
+
+    # 9) GitHub 可达性（热更新需要）
+    try:
+        chk = be.core_check()
+        if chk.get("ok"):
+            cur, latest = chk.get("current") or "", chk.get("latest") or ""
+            if chk.get("uptodate"):
+                findings.append((L_OK, "上游内核", "v%s 已是最新" % cur, ""))
+            else:
+                findings.append((L_WARN, "上游内核", "v%s → v%s 可更新" % (cur or "?", latest),
+                                 "mihomoctl core update --yes"))
+        else:
+            findings.append((L_WARN, "上游内核", chk.get("message", "查询失败"),
+                             "热更新需要能访问 api.github.com（403 多为限流）"))
+    except SystemExit:
+        findings.append((L_WARN, "上游内核", "查询未完成", ""))
+
+    if args.json:
+        print(json.dumps({"ok": not any(f[0] == L_ERR for f in findings),
+                          "findings": [{"level": f[0], "item": f[1], "detail": f[2], "hint": f[3]}
+                                       for f in findings]}, ensure_ascii=False, indent=2))
+    else:
+        icon = {L_OK: ui.ok("✓"), L_WARN: ui.warn("!"), L_ERR: ui.bad("✗")}
+        ui.say(ui.bold("体检结果"))
+        for lvl, item, detail, hint in findings:
+            ui.say("  %s %s" % (icon[lvl], item.ljust(18)))
+            ui.say("     %s" % detail)
+            if hint:
+                ui.say("     %s" % ui.dim("建议: " + hint))
+        errs = sum(1 for f in findings if f[0] == L_ERR)
+        warns = sum(1 for f in findings if f[0] == L_WARN)
+        ui.say("")
+        ui.say("%d 项检查：%s %s" % (len(findings),
+                                     ui.bad("%d 个错误" % errs) if errs else ui.ok("0 个错误"),
+                                     ui.warn("· %d 个提示" % warns) if warns else ui.dim("· 无提示")))
+    return EXIT_FAIL if any(f[0] == L_ERR for f in findings) else EXIT_OK
+
+
+def cmd_config(be, ui, args):
+    if args.sub == "test":
+        d = be.config_test()
+        if args.json:
+            print(json.dumps(d, ensure_ascii=False, indent=2))
+        elif d.get("ok"):
+            ui.say(ui.ok("配置校验通过") + "  %s" % d.get("message", ""))
+        else:
+            ui.say(ui.bad("配置校验失败") + "  %s" % d.get("message", ""))
+        return EXIT_OK if d.get("ok") else EXIT_FAIL
+    if args.sub == "show":
+        path = (be.local.CONFIG_PATH if be.local else os.path.join(args.data_dir or "", "config.yaml"))
+        text = read_text(path)
+        if not text:
+            die("读不到配置文件：%s" % (path or "（数据目录未知）"))
+        keys = ("mixed-port", "port", "socks-port", "external-controller", "external-ui",
+                "allow-lan", "mode", "secret", "log-level", "geox-url", "unified-delay")
+        ui.say(ui.bold(path))
+        for k in keys:
+            m = re.search(r"(?m)^%s:.*$" % re.escape(k), text)
+            if m:
+                ui.kv(k, m.group(0).split(":", 1)[1].strip() or "(空)")
+        ui.kv("proxies", count_top_nodes(text))
+        ui.kv("proxy-groups", len(re.findall(r"(?m)^  - name:", text)))
+        ui.kv("rules", len(re.findall(r"(?m)^  - ", text)))
+        for key in ("proxy-providers", "rule-providers"):
+            if key in text:
+                block = text.split(key + ":", 1)[1]
+                block = re.split(r"(?m)^[a-z_]+:", block, maxsplit=1)[0]
+                ui.kv(key, len(re.findall(r"(?m)^  [A-Za-z0-9_-]+:", block)))
+        return EXIT_OK
+    die("未知 config 子命令：%s" % args.sub, EXIT_USAGE)
+
+
+def cmd_sub(be, ui, args):
+    if args.sub == "show":
+        if be.local:
+            name, url = be.local.read_subscription_url()
+            if not url:
+                ui.say(ui.warn("未配置订阅"))
+                return EXIT_OK
+            ui.kv("名称", name or "(未命名)")
+            ui.kv("链接", (url[:80] + "…") if len(url) > 80 else url)
+            ui.kv("文件", be.local.SUBSCRIPTION_PATH)
+        else:
+            d = be.status()
+            if not d.get("subscription_configured"):
+                ui.say(ui.warn("未配置订阅"))
+            else:
+                ui.kv("名称", d.get("subscription_name") or "(未命名)")
+                ui.kv("节点", d.get("sub_proxies"))
+            ui.say(ui.dim("（远程模式只能看状态，改订阅请在 NAS 上用本地模式或应用设置）"))
+        return EXIT_OK
+
+    if args.sub in ("set", "clear"):
+        if not be.local:
+            die("订阅写入需要本地模式（在 NAS 上运行，不加 --remote）", EXIT_USAGE)
+        path = be.local.SUBSCRIPTION_PATH
+        if args.sub == "clear":
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            ui.say(ui.ok("已清除订阅"))
+            if args.restart:
+                return _reload(be, ui)
+            return EXIT_OK
+        url = (args.value or "").strip()
+        if not url:
+            die("sub set 需要订阅链接", EXIT_USAGE)
+        if not re.match(r"^https?://", url, re.I):
+            die("订阅链接必须以 http:// 或 https:// 开头", EXIT_USAGE)
+        name = (args.name or "").strip()
+        name = re.sub(r"[|\r\n]", "", name)[:40]
+        content = ("%s|%s" % (name, url)) if name else url
+        be.local.atomic_write(path, content + "\n")
+        ui.say(ui.ok("已写入订阅") + "  %s" % (name or "(未命名)"))
+        if args.restart:
+            return _reload(be, ui)
+        ui.say(ui.dim("下一步: mihomoctl sub update"))
+        return EXIT_OK
+
+    if args.sub == "update":
+        d = be.update_subscription()
+        if args.json:
+            print(json.dumps(d, ensure_ascii=False, indent=2))
+        if d.get("ok"):
+            ui.say(ui.ok("订阅更新成功") + "  %s" % d.get("message", ""))
+            if d.get("nodes") is not None:
+                ui.kv("节点数", d["nodes"])
+            return EXIT_OK
+        ui.say(ui.bad("订阅更新失败") + "  %s" % d.get("message", ""))
+        ui.say(ui.dim("原配置未被改动，可直接重试"))
+        return EXIT_FAIL
+    die("未知 sub 子命令：%s" % args.sub, EXIT_USAGE)
+
+
+def _reload(be, ui):
+    d = be.update_subscription()
+    if d.get("ok"):
+        ui.say(ui.ok("已热重载") + "  %s" % d.get("message", ""))
+        return EXIT_OK
+    ui.say(ui.bad("热重载失败") + "  %s" % d.get("message", ""))
+    return EXIT_FAIL
+
+
+def cmd_rules(be, ui, args):
+    sub = args.sub
+    if sub == "list":
+        d = be.rules()
+        rules = d.get("rules") or []
+        if args.json:
+            print(json.dumps(d, ensure_ascii=False, indent=2))
+            return EXIT_OK
+        ui.say(ui.bold("%d 条自定义规则" % len(rules)) + "  " + ui.dim(d.get("path", "")))
+        for r in rules:
+            ui.say("  " + r)
+        if not rules:
+            ui.say(ui.dim("  添加: mihomoctl rules add example.ai"))
+        return EXIT_OK
+
+    action = {"add": "add", "del": "remove", "set": "set", "file": "set"}[sub]
+    items = list(args.values or [])
+    if args.value:
+        items.insert(0, args.value)
+    if sub == "file":
+        src = args.value or "-"
+        text = sys.stdin.read() if src == "-" else read_text(src)
+        items = [l for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+        if not items:
+            die("规则文件为空：%s" % src)
+    if not items:
+        die("rules %s 需要至少一条规则" % sub, EXIT_USAGE)
+
+    d = be.rules_apply(action, items)
+    if args.json:
+        print(json.dumps(d, ensure_ascii=False, indent=2))
+    if d.get("ok"):
+        ui.say(ui.ok(d.get("message", "已更新")) +
+               ("  生效 %d 条" % d["count"] if d.get("count") is not None else ""))
+        for r in (d.get("applied") or []):
+            ui.say("  " + r)
+        if d.get("reloaded") is False:
+            ui.say(ui.warn("热重载未确认：") + " %s" % d.get("reload_message", ""))
+        return EXIT_OK
+    ui.say(ui.bad(d.get("message", "失败")))
+    return EXIT_FAIL
+
+
+def cmd_core(be, ui, args):
+    if args.sub == "check":
+        d = be.core_check()
+        if args.json:
+            print(json.dumps(d, ensure_ascii=False, indent=2))
+            return EXIT_OK if d.get("ok") else EXIT_FAIL
+        if not d.get("ok"):
+            ui.say(ui.bad("检查失败") + "  %s" % d.get("message", ""))
+            return EXIT_FAIL
+        ui.kv("当前", "v%s" % (d.get("current") or "?"))
+        ui.kv("最新", "v%s" % d.get("latest"))
+        ui.kv("平台", d.get("arch"))
+        ui.kv("资产", "%s（%s）" % (d.get("asset"), human(d.get("size"))))
+        ui.kv("结论", ui.ok("已是最新") if d.get("uptodate") else ui.warn("可更新"))
+        return EXIT_OK
+
+    if args.sub == "update":
+        if not args.yes:
+            die("内核热更新会重启内核（代理中断几秒）。加 --yes 确认执行", EXIT_CONFIRM)
+        ui.say(ui.dim("提示：更新会重启内核，代理中断几秒；任一步失败都保留原内核"))
+        d = be.update_core()
+        if args.json:
+            print(json.dumps(d, ensure_ascii=False, indent=2))
+        if d.get("ok"):
+            ui.say(ui.ok("内核更新完成") + "  %s" % d.get("message", ""))
+            return EXIT_OK
+        ui.say(ui.bad("内核更新失败") + "  %s" % d.get("message", ""))
+        return EXIT_FAIL
+    die("未知 core 子命令：%s" % args.sub, EXIT_USAGE)
+
+
+def cmd_panel(be, ui, args):
+    if args.sub == "version":
+        v = be.panel_version()
+        if args.json:
+            print(json.dumps({"ok": bool(v), "version": v}, ensure_ascii=False))
+        else:
+            ui.say("面板版本: " + ("v%s" % v if v else ui.warn("未检测到（面板 :9091 未响应）")))
+        return EXIT_OK if v else EXIT_FAIL
+    if args.sub == "update":
+        if not args.yes:
+            die("面板更新需加 --yes 确认", EXIT_CONFIRM)
+        d = be.update_panel()
+        if args.json:
+            print(json.dumps(d, ensure_ascii=False, indent=2))
+        if d.get("ok"):
+            ui.say(ui.ok("面板更新完成") + "  %s" % d.get("message", ""))
+            return EXIT_OK
+        ui.say(ui.bad("面板更新失败") + "  %s" % d.get("message", ""))
+        return EXIT_FAIL
+    die("未知 panel 子命令：%s" % args.sub, EXIT_USAGE)
+
+
+def cmd_logs(be, ui, args):
+    d = be.logs(args.lines, args.grep)
+    if not d.get("ok"):
+        die(d.get("message") or "读取日志失败")
+    if args.json:
+        print(json.dumps(d, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    lines = d.get("lines") or []
+    ui.say(ui.dim("%s（尾部 %d 行%s）" % (d.get("path"), args.lines,
+                                        "，已截断" if d.get("truncated") else "")))
+    for l in lines:
+        if re.search(r"error|fatal|panic|time out", l, re.I):
+            ui.say(ui.bad(l))
+        else:
+            ui.say(l)
+    if not lines:
+        ui.say(ui.dim("  （无匹配行）"))
+    return EXIT_OK
+
+
+def find_main_script():
+    cands = []
+    if be_local_main():
+        cands.append(be_local_main())
+    here = HERE
+    cands += [os.path.join(here, "cmd", "main"),
+              os.path.join(here, "target", "cmd", "main"),
+              os.path.join(os.path.dirname(here), "cmd", "main"),
+              "/var/apps/mihomo-core/cmd/main"]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
+def be_local_main():
+    try:
+        return ENGINE.find_main_script() if ENGINE else None
+    except Exception:
+        return None
+
+
+def cmd_service(be, ui, args):
+    """start / stop / restart —— 走 cmd/main，保持与 fnOS 相同的生命周期。"""
+    action = args.sub
+    main_sh = find_main_script()
+    if not main_sh:
+        die("未找到生命周期脚本 cmd/main（TRIM_APPDEST 异常？），"
+            "请在应用中心操作，或 --main 指定路径")
+    if action in ("restart", "stop") and not args.yes:
+        die("%s 会中断代理，加 --yes 确认" % action, EXIT_CONFIRM)
+    try:
+        p = subprocess.run(["bash", main_sh, action], capture_output=True, text=True,
+                           timeout=args.timeout + 60, cwd=os.path.dirname(main_sh))
+    except Exception as e:
+        die("执行失败: %s" % e)
+    out = (p.stdout or "").strip()
+    if out:
+        ui.say(out)
+    if p.returncode != 0:
+        ui.say(ui.bad("cmd/main %s 返回 %d" % (action, p.returncode)))
+        if p.stderr:
+            ui.say(ui.dim(p.stderr.strip()[:500]))
+        return EXIT_FAIL
+    ui.say(ui.ok("cmd/main %s 完成" % action))
+    if action in ("start", "restart"):
+        for _ in range(int(args.timeout)):
+            if port_listening(9090):
+                ui.say(ui.ok("内核 API 已就绪 :9090"))
+                break
+            time.sleep(1)
+        else:
+            ui.say(ui.warn("等待 :9090 超时，请 mihomoctl doctor 排查"))
+    return EXIT_OK
+
+
+def cmd_api(be, ui, args):
+    """直通 Clash API（自动带 secret）。"""
+    if not be.local:
+        die("api 子命令需要本地模式", EXIT_USAGE)
+    path = args.path
+    if not path.startswith("/"):
+        path = "/" + path
+    payload = json.loads(args.data) if args.data else None
+    res = be.local.clash_api(path, args.method, payload, timeout=args.timeout, retries=0)
+    err = None
+    if res is None:
+        ok, err = be.local.clash_api_strict(path, args.method, payload, timeout=args.timeout)
+        if not ok:
+            die("Clash API %s %s 失败：%s" % (args.method, path, err))
+        res = {"ok": True}
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+def cmd_version(be, ui, args):
+    out = {"app_version": "", "engine": be.mode, "engine_error": ENGINE_ERR,
+           "core_binary": "", "data_dir": ""}
+    if be.local:
+        out.update(app_version=be.local.APP_VERSION, core_binary=be.local.CORE_BIN or "",
+                   data_dir=be.local.DATA_DIR, arch=be.local.core_arch(),
+                   config=be.local.CONFIG_PATH, api=be.local.CLASH_API,
+                   panel=be.local.PANEL_API, port=be.local.PORT,
+                   auth=bool(be.local.API_KEY))
+    else:
+        h = be.health()
+        out.update(app_version=h.get("app_version", ""), core_version=h.get("core_version", ""),
+                   panel_version=h.get("panel_version", ""), remote=be.remote)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    for k, v in out.items():
+        if v not in ("", None):
+            ui.kv(k, str(v))
+    return EXIT_OK
+
+
+# ─────────────────────────────────────────────────────────────────
+# 参数解析
+# ─────────────────────────────────────────────────────────────────
+DEFAULTS = dict(json=False, quiet=False, yes=False, timeout=30, remote="", key="",
+                data_dir="", port=None, color=None)
+
+
+def build_parser():
+    """公共选项用 parents 复用，默认值 SUPPRESS：
+    `mihomoctl --json status` 与 `mihomoctl status --json` 两种写法都成立，
+    且子命令解析不会覆盖主解析器已拿到的值。
+    """
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="机器可读输出")
+    common.add_argument("--quiet", "-q", action="store_true", default=argparse.SUPPRESS, help="只输出结果行")
+    common.add_argument("--yes", "-y", action="store_true", default=argparse.SUPPRESS,
+                        help="确认有中断风险的操作（重启内核 / 停止服务）")
+    common.add_argument("--timeout", type=int, default=argparse.SUPPRESS, help="单次网络/进程超时（秒，默认 30）")
+    common.add_argument("--remote", metavar="URL", default=argparse.SUPPRESS,
+                        help="强制走状态页 HTTP API（如 http://NAS:9092）")
+    common.add_argument("--key", default=argparse.SUPPRESS, help="API 密钥（或环境变量 MIHOMO_STATUS_KEY）")
+    common.add_argument("--data-dir", metavar="PATH", default=argparse.SUPPRESS, help="覆盖数据目录（本地模式）")
+    common.add_argument("--port", default=argparse.SUPPRESS, help="状态页端口（默认 MIHOMO_STATUS_PORT 或 9092）")
+    common.add_argument("--color", choices=["auto", "always", "never"], default=argparse.SUPPRESS)
+
+    p = argparse.ArgumentParser(
+        prog="mihomoctl", parents=[common],
+        description=__doc__.split("\n")[1].strip(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""示例：
+  mihomoctl doctor                      # 一次看清哪里不对
+  mihomoctl sub set https://a/b "机场A" --restart
+  mihomoctl rules add openai.com        # 自动热重载
+  mihomoctl core update --yes
+  mihomoctl --remote http://192.168.31.101:9092 status
+退出码：0 成功 · 1 失败 · 2 用法错误 · 3 无法连接内核/API · 4 需要 --yes""")
+
+    sub = p.add_subparsers(dest="cmd", metavar="<命令>")
+
+    s = sub.add_parser("status", parents=[common], help="内核 / 面板 / 订阅总览")
+    s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("doctor", parents=[common], help="体检：进程、端口、配置、文件、网络")
+    s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("config", parents=[common], help="配置校验与摘要")
+    s.add_argument("sub", choices=["test", "show"])
+    s.set_defaults(func=cmd_config)
+
+    s = sub.add_parser("sub", parents=[common], help="订阅：查看 / 写入 / 清除 / 拉取")
+    s.add_argument("sub", choices=["show", "set", "clear", "update"])
+    s.add_argument("value", nargs="?", help="订阅链接（set）")
+    s.add_argument("name", nargs="?", help="订阅名称（set，可省略）")
+    s.add_argument("--restart", action="store_true", help="写入后立即拉取并热重载")
+    s.set_defaults(func=cmd_sub)
+
+    s = sub.add_parser("rules", parents=[common], help="自定义规则")
+    s.add_argument("sub", choices=["list", "add", "del", "set", "file"])
+    s.add_argument("value", nargs="?", help="规则，或 file 的路径（- 表示 stdin）")
+    s.add_argument("values", nargs="*", help="更多规则")
+    s.set_defaults(func=cmd_rules)
+
+    s = sub.add_parser("core", parents=[common], help="内核版本与热更新")
+    s.add_argument("sub", choices=["check", "update"])
+    s.set_defaults(func=cmd_core)
+
+    s = sub.add_parser("panel", parents=[common], help="MetaCubeXD 面板")
+    s.add_argument("sub", choices=["version", "update"])
+    s.set_defaults(func=cmd_panel)
+
+    s = sub.add_parser("logs", parents=[common], help="查看运行日志尾部")
+    s.add_argument("lines", nargs="?", type=int, default=80, help="行数（默认 80）")
+    s.add_argument("--grep", metavar="PATTERN", help="按正则过滤")
+    s.set_defaults(func=cmd_logs)
+
+    for name, helptxt in (("start", "启动内核与状态页"), ("stop", "停止（中断代理）"),
+                          ("restart", "重启（中断代理）"), ("status-svc", "cmd/main 生命周期状态")):
+        s = sub.add_parser(name, parents=[common], help=helptxt)
+        s.set_defaults(func=cmd_service, sub=("status" if name == "status-svc" else name))
+
+    s = sub.add_parser("api", parents=[common], help="直通 Clash API")
+    s.add_argument("path", help="如 /proxies")
+    s.add_argument("method", nargs="?", default="GET", choices=["GET", "PUT", "POST", "DELETE"])
+    s.add_argument("data", nargs="?", help="JSON 请求体")
+    s.set_defaults(func=cmd_api)
+
+    s = sub.add_parser("version", parents=[common], help="版本与路径信息")
+    s.set_defaults(func=cmd_version)
+
+    return p
+
+
+def main(argv=None):
+    p = build_parser()
+    args = p.parse_args(argv)
+    if not getattr(args, "cmd", None):
+        p.print_help()
+        return EXIT_USAGE
+    for k, v in DEFAULTS.items():
+        if not hasattr(args, k):
+            setattr(args, k, v)
+    for k in ("json", "quiet", "yes"):
+        setattr(args, k, bool(getattr(args, k)))
+    color = {"always": True, "never": False}.get(args.color)
+    ui = Ui(quiet=args.json or args.quiet, color=color)
+    args.timeout = max(3, min(int(args.timeout), 600))
+    try:
+        be = Backend(args, ui)
+    except SystemExit:
+        raise
+    try:
+        return args.func(be, ui, args) or EXIT_OK
+    except KeyboardInterrupt:
+        print("", file=sys.stderr)
+        die("已中断", EXIT_FAIL)
+    except BrokenPipeError:
+        os._exit(EXIT_OK)
+    except SystemExit:
+        raise
+    except Exception as e:
+        die("内部错误 %s: %s（加 --json 看结构化结果，或 mihomoctl doctor 体检）" % (type(e).__name__, e))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

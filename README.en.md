@@ -60,22 +60,23 @@ An fnOS app: **standalone mihomo proxy core** (auto-start) controlled via the **
 
 If you get `port in use` (9090 / 7890 / 9092) after uninstall/reinstall, a process is leftover. SSH into the NAS and run:
 
+**Try the app's own cleanup first** (v1.1.6+ only kills its own processes, safest):
+
 ```bash
-# kill leftover mihomo / status page processes
-pkill -9 -f mihomo
-pkill -9 -f status_server.py
-
-# force-free the ports (pick one)
-fuser -k 9090/tcp 7890/tcp 9092/tcp    # if fuser exists
-# or find the PID with lsof and kill it
-lsof -i :9090
-kill -9 <PID>
-
-# confirm ports are free (should output nothing)
-ss -tln | grep -E ':9090|:7890|:9092'
+/vol*/@appcenter/mihomo-core/cmd/main stop     # or: mihomoctl doctor — it says who holds the port
 ```
 
-> 💡 The app cleans up processes on uninstall; if still occupied, it's usually a leftover from manual testing — free it with the commands above.
+If still occupied, **locate the PID with `lsof` instead of `pkill -f mihomo`** — that would also kill any *other* mihomo / Clash instance on the NAS (other apps, containers):
+
+```bash
+lsof -i :9090 -i :7890 -i :9092
+ps -p <PID> -o args=          # confirm it belongs to this app before killing
+kill -9 <PID>
+
+ss -tln | grep -E ':9090|:7890|:9092'   # should output nothing
+```
+
+> 💡 The app cleans up on uninstall; if a port is still taken it's usually leftover from manual testing, or another app owns it (`mihomoctl doctor` tells you which).
 
 ## Config
 

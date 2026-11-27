@@ -1,153 +1,362 @@
 #!/bin/bash
-# mihomo-core — 只运行 mihomo 内核（自启服务），用 MetaCubeXD 面板控制
-# v1.1.1 — 加固生命周期脚本，增加错误日志
+# mihomo-core — 生命周期脚本（启动 / 停止 / 状态 / 重启）
+# v1.1.6 — 稳健性加固：目录与依赖前置检查、启动串行化（flock）、
+#          端口只清自己的进程、就绪等待带超时与退避、命令超时统一控制。
 set -uo pipefail
-
-# stderr 也写到日志（排查 fnOS 升级报错）
-exec 2>>"${DATA_DIR:-/vol4/@appdata/mihomo-core}/mihomo.log" 2>/dev/null || true
 
 APP_NAME="${TRIM_APPNAME:-mihomo-core}"
 APP_DIR="${TRIM_APPDEST:-/var/apps/${APP_NAME}}"
 DATA_DIR="${TRIM_PKGVAR:-/vol4/@appdata/${APP_NAME}}"
+
+# 目录先建好，否则下面的 exec 重定向会失败（原先 DATA_DIR 未赋值就引用）
+mkdir -p "${DATA_DIR}" 2>/dev/null || true
+LOG="${DATA_DIR}/mihomo.log"
+LOCK_FILE="${DATA_DIR}/lifecycle.lock"
+exec 2>>"${LOG}" || true
+
 MIHOMO_BIN="${APP_DIR}/mihomo"
 STATUS_BIN="${APP_DIR}/status_server.py"
+CTL_BIN="${APP_DIR}/mihomoctl"
 # 兼容 fnOS 各种 TRIM_APPDEST：实际文件可能在 APP_DIR 或其 target 子目录
+# 注意只切换「二进制所在目录」RUN_DIR，APP_DIR 保持原值用于识别本应用进程
+RUN_DIR="${APP_DIR}"
 if [ ! -f "${MIHOMO_BIN}" ] && [ -f "${APP_DIR}/target/mihomo" ]; then
-    MIHOMO_BIN="${APP_DIR}/target/mihomo"
+    RUN_DIR="${APP_DIR}/target"
+    MIHOMO_BIN="${RUN_DIR}/mihomo"
 fi
-if [ ! -f "${STATUS_BIN}" ] && [ -f "${APP_DIR}/target/status_server.py" ]; then
-    STATUS_BIN="${APP_DIR}/target/status_server.py"
-fi
+[ -f "${STATUS_BIN}" ] || STATUS_BIN="${RUN_DIR}/status_server.py"
+[ -f "${CTL_BIN}" ] || CTL_BIN="${RUN_DIR}/mihomoctl"
+
 STATUS_PORT="${MIHOMO_STATUS_PORT:-9092}"
-APP_VERSION="${MIHOMO_APP_VERSION:-1.1.4}"
-LOG="${DATA_DIR}/mihomo.log"
+PROXY_PORT="${MIHOMO_PROXY_PORT:-7890}"
+API_PORT="${MIHOMO_API_PORT:-9090}"
+APP_VERSION="${MIHOMO_APP_VERSION:-1.1.6}"
 PID_FILE="${DATA_DIR}/mihomo.pid"
 STATUS_PID_FILE="${DATA_DIR}/status.pid"
 CORE_CONFIG="${DATA_DIR}/config.yaml"
 
-mkdir -p "${DATA_DIR}" 2>/dev/null || true
+# 单次外部命令的最长等待（秒）
+CURL_TIMEOUT="${MIHOMO_CMD_TIMEOUT:-8}"
+START_WAIT="${MIHOMO_START_WAIT:-40}"
 
-log() { echo "[$(date '+%F %T')] $*" >> "${LOG}" 2>/dev/null || true; }
-elog() { echo "[$(date '+%F %T')] ERROR: $*" >> "${LOG}" 2>/dev/null; echo "ERROR: $*" >&2; }
+log() { echo "[$(date '+%F %T')] $*" >>"${LOG}" 2>/dev/null || true; }
+elog() {
+    echo "[$(date '+%F %T')] ERROR: $*" >>"${LOG}" 2>/dev/null
+    echo "ERROR: $*" >&2
+}
 
-# ── 检查端口是否被占用（非本脚本启动的进程） ─────────────
-port_occupied() {
-    local port="$1" pid=""
-    pid=$(lsof -ti :"${port}" 2>/dev/null) || true
-    if [ -z "${pid}" ]; then
-        return 1
-    fi
-    local cmd=""
-    cmd=$(ps -p "${pid}" -o args= 2>/dev/null) || true
-    if [ -n "${cmd}" ] && echo "${cmd}" | grep -qE 'mihomo|status_server'; then
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ── 按命令行片段找 PID ────────────────────────────────────
+# 依次尝试 pgrep → /proc（Linux 必有，精简系统也能用）→ ps -ef。
+# 只按「本应用路径」匹配，绝不按进程名 mihomo 全局匹配。
+match_pids() {
+    local needle="$1" p cmd
+    [ -n "${needle}" ] || return 0
+    if have pgrep; then
+        pgrep -f -- "${needle}" 2>/dev/null || true
         return 0
     fi
-    return 2
+    if [ -d /proc ]; then
+        for p in /proc/[0-9]*; do
+            [ -r "${p}/cmdline" ] || continue
+            cmd=$(tr '\0' ' ' <"${p}/cmdline" 2>/dev/null) || continue
+            case "${cmd}" in *"${needle}"*) echo "${p#/proc/}" ;; esac
+        done
+        return 0
+    fi
+    if have ps; then
+        ps -ef 2>/dev/null | while read -r pid _rest; do
+            case "${pid}" in ''|*[!0-9]*) continue ;; esac
+            case "${_rest}" in *"${needle}"*) echo "${pid}" ;; esac
+        done
+    fi
+    return 0
+}
+
+pid_cmdline() {
+    local p="$1"
+    [ -d "/proc/${p}" ] && { tr '\0' ' ' <"/proc/${p}/cmdline" 2>/dev/null; return 0; }
+    ps -p "${p}" -o args= 2>/dev/null
+}
+
+# ── 不可杀进程：自身 + 全部祖先 + 生命周期脚本自身 ────────
+# upgrade_init / uninstall_callback 会调用 cmd/main stop，
+# 若按路径匹配把自己或父进程杀掉，fnOS 会看到 137（SIGKILL）报错。
+protected_pids() {
+    local p="$1" i=0 ppid=""
+    while [ -n "${p}" ] && [ "${p}" != "0" ] && [ "${p}" != "1" ] && [ "${i}" -lt 32 ]; do
+        echo "${p}"
+        ppid=""
+        if [ -r "/proc/${p}/stat" ]; then
+            ppid=$(awk '{print $4}' "/proc/${p}/stat" 2>/dev/null) || ppid=""
+        fi
+        case "${ppid}" in ''|*[!0-9]*) break ;; esac
+        p="${ppid}"
+        i=$((i + 1))
+    done
+}
+
+is_protected() {
+    local p="$1" cmd="$2"
+    [ "${p}" = "$$" ] && return 0
+    case " ${PROTECTED_LIST} " in *" ${p} "*) return 0 ;; esac
+    case "${cmd}" in
+        *"/cmd/main"*|*"/main "*|*config_callback*|*config_init*|*install_callback*|\
+        *install_init*|*upgrade_callback*|*upgrade_init*|*uninstall_callback*|\
+        *uninstall_init*|*mihomoctl*|*lifecycle*) return 0 ;;
+    esac
+    return 1
+}
+
+PROTECTED_LIST=$(protected_pids "$$" | tr '\n' ' ')
+
+# ── 带超时的 curl（避免网络异常时脚本挂死）──────────────
+http_get() {
+    local url="$1" extra="${2:-}"
+    if have curl; then
+        curl -sf --max-time "${CURL_TIMEOUT}" ${extra} "${url}" 2>/dev/null
+    elif have wget; then
+        wget -q -T "${CURL_TIMEOUT}" -t 1 -O - "${url}" 2>/dev/null
+    else
+        python3 - "$url" <<'PY' 2>/dev/null
+import sys, urllib.request
+try:
+    with urllib.request.urlopen(sys.argv[1], timeout=8) as r:
+        sys.stdout.write(r.read().decode('utf-8', 'replace'))
+except Exception:
+    pass
+PY
+    fi
+}
+
+# 判定「确实是 mihomo 内核在应答」：光有 HTTP 200 不够——
+# 端口上若跑着别的服务，只看状态码会误判成「内核已运行」而跳过启动。
+api_ok() {
+    local body
+    body=$(http_get "http://127.0.0.1:${API_PORT}/version") || return 1
+    case "${body}" in *'"version"'*) return 0 ;; *) return 1 ;; esac
+}
+
+page_ok() {
+    local body
+    body=$(http_get "http://127.0.0.1:${STATUS_PORT}/api/health") || return 1
+    case "${body}" in *'"app_version"'*) return 0 ;; *) return 1 ;; esac
+}
+
+# ── 端口占用者 PID（只认本应用的进程，绝不碰别人的）──────
+# 判定依据是「本应用目录下的路径」，而不是进程名 mihomo ——
+# 同一台 NAS 上跑着其他 mihomo / Clash 实例时不会误杀。
+is_ours() {
+    local cmd="$1"
+    case "${cmd}" in
+        "${APP_DIR}"/*|"${RUN_DIR}"/*) return 0 ;;
+        *"/${APP_NAME}/"*) return 0 ;;
+        *status_server.py*"${APP_NAME}"*) return 0 ;;
+    esac
+    return 1
+}
+
+port_pids() {
+    local port="$1"
+    [ -n "${port}" ] || return 0
+    if have lsof; then
+        lsof -ti :"${port}" 2>/dev/null || true
+    elif have fuser; then
+        fuser "${port}/tcp" 2>/dev/null | tr -s ' ' '\n' || true
+    fi
+}
+
+own_pids_on_port() {
+    local port="$1" pid cmd
+    for pid in $(port_pids "${port}"); do
+        case "${pid}" in ''|*[!0-9]*) continue ;; esac
+        cmd=$(pid_cmdline "${pid}") || continue
+        is_ours "${cmd}" && echo "${pid}"
+    done
+    return 0
+}
+
+port_owner_foreign() {
+    # 端口被「不是本应用」的进程占用时返回 0
+    local port="$1" pid cmd seen=0
+    for pid in $(port_pids "${port}"); do
+        case "${pid}" in ''|*[!0-9]*) continue ;; esac
+        seen=1
+        cmd=$(pid_cmdline "${pid}") || continue
+        is_ours "${cmd}" || return 0
+    done
+    return 1
+}
+
+kill_own_on_port() {
+    local port="$1" pid
+    for pid in $(own_pids_on_port "${port}"); do
+        log "killing our process ${pid} on port ${port}"
+        kill "${pid}" 2>/dev/null || true
+    done
+}
+
+# ── 启动串行化：fnOS 可能并发调用 start/status ───────────
+# 优先 flock；没有 flock（部分精简系统）时用 mkdir 原子锁兜底，
+# 持锁进程已退出或锁超过 180s 视为脏锁并回收。
+LOCK_DIR="${DATA_DIR}/lifecycle.lock.d"
+lock_acquire_dir() {
+    local i=1
+    while [ "${i}" -le 60 ]; do
+        if mkdir "${LOCK_DIR}" 2>/dev/null; then
+            echo "$$" >"${LOCK_DIR}/pid" 2>/dev/null
+            return 0
+        fi
+        local holder=""
+        holder=$(cat "${LOCK_DIR}/pid" 2>/dev/null | tr -dc '0-9') || true
+        if [ -n "${holder}" ] && ! kill -0 "${holder}" 2>/dev/null; then
+            log "回收脏锁（pid ${holder} 已退出）"
+            rm -rf "${LOCK_DIR}" 2>/dev/null || true
+            continue
+        fi
+        if [ -f "${LOCK_DIR}/pid" ] && \
+           [ "$(( $(date +%s) - $(stat -c %Y "${LOCK_DIR}/pid" 2>/dev/null || echo 0) ))" -gt 180 ]; then
+            log "回收超时锁"
+            rm -rf "${LOCK_DIR}" 2>/dev/null || true
+            continue
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+with_lock() {
+    local fn="$1" rc=0
+    if have flock; then
+        if exec 9>"${LOCK_FILE}" 2>/dev/null && flock -w 60 9; then
+            "${fn}"; rc=$?
+            flock -u 9 2>/dev/null || true
+            return ${rc}
+        fi
+        elog "另一个生命周期操作正在进行（等待 60s 超时），本次跳过"
+        return 1
+    fi
+    if lock_acquire_dir; then
+        trap 'rm -rf "${LOCK_DIR}" 2>/dev/null || true' EXIT INT TERM
+        "${fn}"; rc=$?
+        rm -rf "${LOCK_DIR}" 2>/dev/null || true
+        trap - EXIT INT TERM
+        return ${rc}
+    fi
+    elog "另一个生命周期操作正在进行（等待 60s 超时），本次跳过"
+    return 1
+}
+
+# ── 依赖与文件检查 ──────────────────────────────────────
+preflight() {
+    local missing=0
+    [ -f "${MIHOMO_BIN}" ] || { elog "内核二进制不存在: ${MIHOMO_BIN}"; missing=1; }
+    [ "${missing}" -eq 0 ] && [ ! -x "${MIHOMO_BIN}" ] && chmod +x "${MIHOMO_BIN}" 2>/dev/null
+    [ -f "${STATUS_BIN}" ] || log "WARN: 状态页脚本不存在: ${STATUS_BIN}"
+    have python3 || { elog "python3 不可用，状态页与订阅拉取将失败"; }
+    return ${missing}
+}
+
+# 随包文件可能在 APP_DIR 或 APP_DIR/target，取实际存在的那个
+pkg_file() {
+    local name="$1"
+    [ -f "${RUN_DIR}/${name}" ] && { echo "${RUN_DIR}/${name}"; return 0; }
+    [ -f "${APP_DIR}/${name}" ] && { echo "${APP_DIR}/${name}"; return 0; }
+    return 1
 }
 
 ensure_config() {
+    local seed=""
     if [ ! -f "${CORE_CONFIG}" ]; then
-        if [ -f "${APP_DIR}/config.yaml" ]; then
-            cp "${APP_DIR}/config.yaml" "${CORE_CONFIG}" 2>/dev/null
-            log "initialized config.yaml"
-        fi
+        seed=$(pkg_file config.yaml) || true
+        [ -n "${seed}" ] && cp "${seed}" "${CORE_CONFIG}" 2>/dev/null && log "initialized config.yaml"
     fi
     if [ -f "${DATA_DIR}/subscription_url" ]; then
         local subdata=""
-        subdata=$(cat "${DATA_DIR}/subscription_url" 2>/dev/null) || true
+        subdata=$(head -n 1 "${DATA_DIR}/subscription_url" 2>/dev/null | tr -d '\r') || true
         if [ -n "${subdata}" ]; then
             apply_subscription "${subdata}"
         fi
     fi
-    if [ -f "${APP_DIR}/geoip.metadb" ]; then
-        cp -f "${APP_DIR}/geoip.metadb" "${DATA_DIR}/geoip.metadb" 2>/dev/null || true
+    seed=$(pkg_file geoip.metadb) || true
+    if [ -n "${seed}" ]; then
+        cp -f "${seed}" "${DATA_DIR}/geoip.metadb" 2>/dev/null || true
         log "preseed geoip.metadb"
     fi
-    if [ ! -f "${DATA_DIR}/geosite.dat" ] && [ -f "${APP_DIR}/geosite.dat" ]; then
-        cp "${APP_DIR}/geosite.dat" "${DATA_DIR}/geosite.dat" 2>/dev/null || true
-        log "preseed geosite.dat"
+    if [ ! -f "${DATA_DIR}/geosite.dat" ]; then
+        seed=$(pkg_file geosite.dat) || true
+        [ -n "${seed}" ] && cp "${seed}" "${DATA_DIR}/geosite.dat" 2>/dev/null && log "preseed geosite.dat"
     fi
+    # 清理上次中断留下的临时文件
+    rm -f "${CORE_CONFIG}.new" "${CORE_CONFIG}.prev" "${DATA_DIR}/mihomo.new" \
+          "${DATA_DIR}/mihomo.new.gz" "${DATA_DIR}"/*.part 2>/dev/null || true
+    return 0
 }
 
 apply_subscription() {
     local subdata="$1"
-    if [ -z "${subdata}" ]; then
-        return 0
-    fi
-    local url=""
-    if [[ "${subdata}" == *"|"* ]]; then
-        url="${subdata#*|}"
-    else
-        url="${subdata}"
-    fi
-    url="$(echo "${url}" | tr -d '[:space:]')"
-    if [ -z "${url}" ]; then
-        return 0
-    fi
-    log "apply_subscription: pulling ${url}"
-    python3 - "${url}" "${CORE_CONFIG}" <<'PYEOF' 2>/dev/null
-import sys, re, urllib.request, os
-url, p = sys.argv[1], sys.argv[2]
+    [ -n "${subdata}" ] || return 0
+    have python3 || { elog "python3 不可用，无法拉取订阅（保留现有 config.yaml）"; return 0; }
 
+    # 统一走 status_server 的引擎（mihomoctl 也只是它的一层包装）：
+    # 原子写盘 + `mihomo -t` 校验 + 失败保留原配置。
+    # 这里不再自带一份改写逻辑——两份实现会各自漂移（曾经就是如此）。
+    local engine=""
+    [ -f "${CTL_BIN}" ] && engine="cli"
+    [ -f "${STATUS_BIN}" ] && engine="${engine:-import}"
+
+    case "${engine}" in
+      cli)
+        local out=""
+        out=$(python3 "${CTL_BIN}" --data-dir "${DATA_DIR}" --quiet sub update 2>&1)
+        local rc=$?
+        log "apply_subscription via mihomoctl: rc=${rc} ${out}"
+        return 0
+        ;;
+      import)
+        log "apply_subscription: mihomoctl 不可用，直接 import status_server"
+        MIHOMO_DATA_DIR="${DATA_DIR}" MIHOMO_CLASH_API="http://127.0.0.1:${API_PORT}" \
+        MIHOMO_PROXY_PORT="${PROXY_PORT}" MIHOMO_API_PORT="${API_PORT}" \
+        python3 - "${STATUS_BIN}" <<'PYEOF' 2>>"${LOG}"
+import os, sys, importlib.util
+spec = importlib.util.spec_from_file_location("status_server", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
 try:
-    req = urllib.request.Request(url, headers={"User-Agent": "clash.meta", "Accept": "application/yaml"})
-    with urllib.request.urlopen(req, timeout=40) as r:
-        data = r.read().decode('utf-8', errors='replace')
-    if not data.strip():
-        print("EMPTY"); sys.exit(1)
-    data = re.sub(r'(?m)^mixed-port:.*$', 'mixed-port: 7890', data)
-    data = re.sub(r'(?m)^port:.*$', 'port: 7890', data)
-    data = re.sub(r'(?m)^socks-port:.*$', 'socks-port: 7890', data)
-    data = re.sub(r'(?m)^external-controller:.*$', "external-controller: '0.0.0.0:9090'", data)
-    # 局域网访问默认打开（订阅默认 false 会断局域网代理）
-    data = re.sub(r'(?m)^allow-lan:.*$', 'allow-lan: true', data)
-    if not re.search(r'(?m)^allow-lan:', data):
-        data = data.replace('mixed-port: 7890', 'mixed-port: 7890\nallow-lan: true', 1)
-
-    # Inject user-custom rules from an independent file (custom-rules.txt).
-    # The user's AI / relay rules live in that standalone file so they survive
-    # subscription updates. We re-inject a `type: file` rule-provider + the
-    # `RULE-SET,custom` rule into the refreshed config so the custom rules stay
-    # active without being overwritten by the subscription.
-    custom_path = os.path.join(os.path.dirname(p), 'custom-rules.txt')
-    if os.path.isfile(custom_path) and os.path.getsize(custom_path) > 0:
-        try:
-            # 1) rules: add RULE-SET,custom before the MATCH fallback
-            lines = data.splitlines()
-            out = []
-            injected = False
-            for line in lines:
-                if not injected and line.strip().startswith('- ') and 'MATCH' in line:
-                    out.append('  - RULE-SET,custom,💬 Ai平台')
-                    injected = True
-                out.append(line)
-            if not injected:
-                out.append('  - RULE-SET,custom,💬 Ai平台')
-            data = '\n'.join(out)
-            # 2) rule-providers: add custom (type: file, local file)
-            prov = '\n  custom:\n    type: file\n    behavior: classical\n    format: text\n    path: "%s"\n' % custom_path
-            if 'rule-providers:' in data:
-                data = data.replace('rule-providers:', 'rule-providers:' + prov, 1)
-            else:
-                data = data + '\nrule-providers:' + prov
-        except Exception:
-            pass
-
-    open(p, 'w', encoding='utf-8').write(data)
-    print("OK", len(data))
+    spec.loader.exec_module(mod)
 except Exception as e:
-    print("ERR", e); sys.exit(1)
+    print("import status_server failed:", e); sys.exit(1)
+d = os.environ["MIHOMO_DATA_DIR"]
+mod.DATA_DIR = d
+mod.CONFIG_PATH = os.path.join(d, "config.yaml")
+mod.CUSTOM_RULES_PATH = os.path.join(d, "custom-rules.txt")
+mod.SUBSCRIPTION_PATH = os.path.join(d, "subscription_url")
+mod.LOG_PATH = os.path.join(d, "mihomo.log")
+r = mod.do_update_subscription()
+print("sub update:", r.get("ok"), r.get("message"))
+sys.exit(0 if r.get("ok") else 1)
 PYEOF
-    return 0
+        local rc=$?
+        log "apply_subscription via status_server: rc=${rc}"
+        [ "${rc}" -eq 0 ] || log "订阅拉取未成功，保留现有 config.yaml（可用 mihomoctl doctor 排查）"
+        return 0
+        ;;
+      *)
+        elog "既无 mihomoctl 也无 status_server.py，跳过订阅拉取"
+        return 0
+        ;;
+    esac
 }
 
-# ── 启动 mihomo 内核 ─────────────────────────────────────
-start() {
-    local core_running=no
+# ── 启动 ────────────────────────────────────────────────
+do_start() {
+    preflight || log "preflight 报告缺失文件，仍尝试启动"
+    ensure_config
 
+    local core_running=no old_pid=""
     if [ -f "${PID_FILE}" ]; then
-        local old_pid=""
-        old_pid=$(cat "${PID_FILE}" 2>/dev/null) || true
+        old_pid=$(cat "${PID_FILE}" 2>/dev/null | tr -dc '0-9') || true
         if [ -n "${old_pid}" ] && kill -0 "${old_pid}" 2>/dev/null; then
             core_running=yes
             log "already running (pid ${old_pid})"
@@ -155,110 +364,146 @@ start() {
             rm -f "${PID_FILE}" 2>/dev/null || true
         fi
     fi
-
-    if [ "${core_running}" = "no" ] && curl -sf "http://127.0.0.1:9090/version" >/dev/null 2>&1; then
+    if [ "${core_running}" = "no" ] && api_ok; then
         core_running=yes
-        log "port 9090 already serving — treating as running"
+        log "port ${API_PORT} already serving — treating as running"
     fi
 
     if [ "${core_running}" = "no" ]; then
-        ensure_config || true
-        nohup "${MIHOMO_BIN}" -d "${DATA_DIR}" -f "${CORE_CONFIG}" >> "${LOG}" 2>&1 &
-        echo $! > "${PID_FILE}"
-        log "mihomo started (pid $(cat "${PID_FILE}" 2>/dev/null))"
-
-        local ready=no i=""
-        for i in $(seq 1 20); do
-            if curl -sf "http://127.0.0.1:9090/version" >/dev/null 2>&1; then
-                log "core ready on :9090 after ${i}s"
-                ready=yes
-                break
+        if [ ! -f "${MIHOMO_BIN}" ]; then
+            elog "无法启动：内核二进制不存在 ${MIHOMO_BIN}"
+        else
+            if port_owner_foreign "${API_PORT}"; then
+                elog "端口 ${API_PORT} 被非本应用进程占用，内核可能无法启动（先处理冲突再重试）"
             fi
-            sleep 1
-        done
-        if [ "${ready}" = "no" ]; then
-            log "core start timed out"
+            nohup "${MIHOMO_BIN}" -d "${DATA_DIR}" -f "${CORE_CONFIG}" >>"${LOG}" 2>&1 &
+            local newpid=$!
+            echo "${newpid}" >"${PID_FILE}" 2>/dev/null || true
+            log "mihomo started (pid ${newpid})"
+
+            local ready=no i=1 wait_max="${START_WAIT}"
+            while [ "${i}" -le "${wait_max}" ]; do
+                if api_ok; then
+                    ready=yes
+                    log "core ready on :${API_PORT} after ${i}s"
+                    break
+                fi
+                kill -0 "${newpid}" 2>/dev/null || { log "core exited during startup"; break; }
+                sleep 1
+                i=$((i + 1))
+            done
+            if [ "${ready}" = "no" ]; then
+                log "core start not ready after ${wait_max}s（配置问题可用 mihomoctl doctor 排查）"
+            fi
         fi
     fi
 
     start_status
+    return 0
 }
 
-# ── 停止 ─────────────────────────────────────────────────
-stop() {
-    log "stop: begin"
-    local pid=""
+start() { with_lock do_start; }
 
-    # 1. 读取 PID 文件
-    if [ -f "${PID_FILE}" ]; then
-        pid=$(cat "${PID_FILE}" 2>/dev/null) || true
+# ── 停止 ────────────────────────────────────────────────
+stop_one() {
+    # $1=pid 文件 $2=描述
+    local pidfile="$1" desc="$2" pid="" i=""
+    if [ -f "${pidfile}" ]; then
+        pid=$(cat "${pidfile}" 2>/dev/null | tr -dc '0-9') || true
     fi
-
-    # 2. 优雅停止
     if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
-        log "stop: killing pid ${pid}"
+        log "stop ${desc} (pid ${pid})"
         kill "${pid}" 2>/dev/null || true
-        local i=""
-        for i in 1 2 3; do
+        i=1
+        while [ "${i}" -le 5 ]; do
             kill -0 "${pid}" 2>/dev/null || break
             sleep 1
+            i=$((i + 1))
         done
-        # 强杀
-        kill -9 "${pid}" 2>/dev/null || true
-        log "stop: stopped pid ${pid}"
+        kill -0 "${pid}" 2>/dev/null && { log "force kill ${desc} pid ${pid}"; kill -9 "${pid}" 2>/dev/null || true; }
     fi
-    rm -f "${PID_FILE}" 2>/dev/null || true
+    rm -f "${pidfile}" 2>/dev/null || true
+    return 0
+}
 
-    # 3. 停止状态页
-    stop_status
+do_stop() {
+    log "stop: begin"
+    stop_one "${PID_FILE}" "core"
+    stop_one "${STATUS_PID_FILE}" "status page"
 
-    # 4. 彻底清理残留（pkill 匹配进程名，不会杀本脚本）
-    pkill -9 -f "${APP_DIR}/mihomo" 2>/dev/null || true
-    pkill -9 -f "status_server" 2>/dev/null || true
-
-    # 5. 释放端口
-    fuser -k 9090/tcp 7890/tcp ${STATUS_PORT}/tcp 2>/dev/null || true
-
+    # 只清理「属于本应用目录」的残留进程（路径限定，绝不按进程名 mihomo 全局杀）
+    local p pat cmd
+    for pat in "${APP_DIR}/" "${RUN_DIR}/"; do
+        [ -d "${pat}" ] || continue
+        for p in $(match_pids "${pat}"); do
+            case "${p}" in ''|*[!0-9]*) continue ;; esac
+            cmd=$(pid_cmdline "${p}") || continue
+            is_protected "${p}" "${cmd}" && continue      # 自身/祖先/生命周期脚本
+            is_ours "${cmd}" || continue
+            log "cleanup residual pid ${p}: ${cmd}"
+            kill -9 "${p}" 2>/dev/null || true
+        done
+    done
+    for p in "${API_PORT}" "${PROXY_PORT}" "${STATUS_PORT}"; do
+        kill_own_on_port "${p}"
+    done
     log "stop: complete"
     return 0
 }
 
-# ── 状态页服务 (:9092) ─────────────────────────────
+stop() { with_lock do_stop; }
+
+# ── 状态页服务 ──────────────────────────────────────────
 start_status() {
-    if [ -f "${STATUS_PID_FILE}" ] && kill -0 "$(cat "${STATUS_PID_FILE}" 2>/dev/null)" 2>/dev/null; then
+    [ -f "${STATUS_BIN}" ] || { log "status page script missing, skip"; return 0; }
+    have python3 || { log "python3 missing, skip status page"; return 0; }
+    if [ -f "${STATUS_PID_FILE}" ] && kill -0 "$(cat "${STATUS_PID_FILE}" 2>/dev/null | tr -dc '0-9')" 2>/dev/null; then
         return 0
     fi
-    if port_occupied "${STATUS_PORT}"; then
-        log "status page port ${STATUS_PORT} occupied, skipping start"
+    if page_ok; then
+        log "status page already serving on :${STATUS_PORT}"
         return 0
     fi
-    MIHOMO_APP_VERSION="${APP_VERSION}" MIHOMO_STATUS_PORT="${STATUS_PORT}" MIHOMO_DATA_DIR="${DATA_DIR}" \
-        nohup /usr/bin/python3 "${STATUS_BIN}" >> "${LOG}" 2>&1 &
-    echo $! > "${STATUS_PID_FILE}"
+    if port_owner_foreign "${STATUS_PORT}"; then
+        log "status page port ${STATUS_PORT} occupied by another process, skipping start"
+        return 0
+    fi
+    MIHOMO_APP_VERSION="${APP_VERSION}" MIHOMO_STATUS_PORT="${STATUS_PORT}" \
+    MIHOMO_DATA_DIR="${DATA_DIR}" MIHOMO_CLASH_API="http://127.0.0.1:${API_PORT}" \
+    MIHOMO_PROXY_PORT="${PROXY_PORT}" MIHOMO_API_PORT="${API_PORT}" \
+    ${MIHOMO_STATUS_KEY:+MIHOMO_STATUS_KEY="${MIHOMO_STATUS_KEY}"} \
+    ${MIHOMO_PANEL_API:+MIHOMO_PANEL_API="${MIHOMO_PANEL_API}"} \
+    ${MIHOMO_GITHUB_API:+MIHOMO_GITHUB_API="${MIHOMO_GITHUB_API}"} \
+    ${MIHOMO_GITHUB_BASE:+MIHOMO_GITHUB_BASE="${MIHOMO_GITHUB_BASE}"} \
+    ${MIHOMO_SKIP_CONFIG_TEST:+MIHOMO_SKIP_CONFIG_TEST="${MIHOMO_SKIP_CONFIG_TEST}"} \
+        nohup python3 "${STATUS_BIN}" >>"${LOG}" 2>&1 &
+    echo $! >"${STATUS_PID_FILE}" 2>/dev/null || true
     log "status page started on :${STATUS_PORT} (pid $!)"
+    local i=1
+    while [ "${i}" -le 10 ]; do
+        page_ok && { log "status page ready after ${i}s"; break; }
+        sleep 1
+        i=$((i + 1))
+    done
+    return 0
 }
 
-stop_status() {
-    local spid=""
-    if [ -f "${STATUS_PID_FILE}" ]; then
-        spid=$(cat "${STATUS_PID_FILE}" 2>/dev/null) || true
-    fi
-    if [ -n "${spid}" ] && kill -0 "${spid}" 2>/dev/null; then
-        kill "${spid}" 2>/dev/null || true
-    fi
-    rm -f "${STATUS_PID_FILE}" 2>/dev/null || true
-}
+stop_status() { stop_one "${STATUS_PID_FILE}" "status page"; }
 
+# ── 状态查询 ────────────────────────────────────────────
 status() {
-    local core_ok=no web_ok=no
-    if [ -f "${PID_FILE}" ] && kill -0 "$(cat "${PID_FILE}" 2>/dev/null)" 2>/dev/null; then
+    local core_ok=no web_ok=no pid=""
+    if [ -f "${PID_FILE}" ]; then
+        pid=$(cat "${PID_FILE}" 2>/dev/null | tr -dc '0-9') || true
+    fi
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
         core_ok=yes
-    elif curl -sf "http://127.0.0.1:9090/version" >/dev/null 2>&1; then
+    elif api_ok; then
         core_ok=yes
     fi
-    if [ -f "${STATUS_PID_FILE}" ] && kill -0 "$(cat "${STATUS_PID_FILE}" 2>/dev/null)" 2>/dev/null; then
+    if [ -f "${STATUS_PID_FILE}" ] && kill -0 "$(cat "${STATUS_PID_FILE}" 2>/dev/null | tr -dc '0-9')" 2>/dev/null; then
         web_ok=yes
-    elif curl -sf "http://127.0.0.1:${STATUS_PORT}/" >/dev/null 2>&1; then
+    elif page_ok; then
         web_ok=yes
     fi
     echo "core=${core_ok} status_page=${web_ok}"
@@ -271,9 +516,31 @@ log "cmd/main called with: ${CMD_ARG}"
 
 case "${CMD_ARG}" in
     start)   start ;;
-    stop)    stop   ;;
+    stop)    stop ;;
     status)  status ;;
     restart) stop; sleep 1; start ;;
-    upgrade) log "upgrade: delegated to start"; start ;;
-    *)       log "unknown command: ${CMD_ARG}"; echo "Usage: $0 {start|stop|status|restart}"; exit 0 ;;
+    reload)  stop; sleep 1; start ;;
+    upgrade) log "upgrade: 确保配置与进程就绪"; start ;;
+    doctor)
+        if [ -f "${CTL_BIN}" ] && have python3; then
+            python3 "${CTL_BIN}" --data-dir "${DATA_DIR}" doctor
+        else
+            elog "mihomoctl 不可用（${CTL_BIN}）"
+            exit 1
+        fi
+        ;;
+    cli)
+        shift
+        if [ -f "${CTL_BIN}" ] && have python3; then
+            python3 "${CTL_BIN}" --data-dir "${DATA_DIR}" "$@"
+        else
+            elog "mihomoctl 不可用（${CTL_BIN}）"
+            exit 1
+        fi
+        ;;
+    *)
+        log "unknown command: ${CMD_ARG}"
+        echo "Usage: $0 {start|stop|status|restart|reload|upgrade|doctor|cli <args>}"
+        exit 0
+        ;;
 esac

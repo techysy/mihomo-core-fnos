@@ -1,7 +1,24 @@
 #!/bin/bash
-set -uo pipefail
 # 安装回调 — mihomo 内核无需额外安装（二进制在 app.tgz 内）
-DATA_DIR="${TRIM_PKGVAR:-/vol4/@appdata/${APP_NAME:-mihomo-core}}"
-mkdir -p "${DATA_DIR}"
-echo "[$(date '+%F %T')] mihomo-core installed" >> "${DATA_DIR}/install.log"
+# v1.1.6 — 建好数据目录并做一次自检，把「装完就不可用」的原因提前写进日志
+set -uo pipefail
+
+APP_NAME="${TRIM_APPNAME:-mihomo-core}"
+DATA_DIR="${TRIM_PKGVAR:-/vol4/@appdata/${APP_NAME}}"
+APP_DIR="${TRIM_APPDEST:-/var/apps/${APP_NAME}}"
+
+mkdir -p "${DATA_DIR}" 2>/dev/null || true
+LOG="${DATA_DIR}/install.log"
+echo "[$(date '+%F %T')] mihomo-core installed" | tee -a "${LOG}" 2>/dev/null || true
+
+# 自检：依赖与关键文件（缺失只记录，不阻断安装）
+for t in python3 curl; do
+    command -v "${t}" >/dev/null 2>&1 || echo "[$(date '+%F %T')] WARN: 缺少 ${t}" | tee -a "${LOG}" 2>/dev/null
+done
+for f in mihomo status_server.py mihomoctl; do
+    if [ ! -f "${APP_DIR}/${f}" ] && [ ! -f "${APP_DIR}/target/${f}" ]; then
+        echo "[$(date '+%F %T')] WARN: 安装包内缺少 ${f}" | tee -a "${LOG}" 2>/dev/null
+    fi
+done
+echo "[$(date '+%F %T')] data dir: ${DATA_DIR}" | tee -a "${LOG}" 2>/dev/null || true
 exit 0

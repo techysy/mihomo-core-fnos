@@ -126,6 +126,26 @@ jobs:
           fi
           grep -E '^(appname|version|arch|platform)[[:space:]]*=' manifest
 
+      # ── 生命周期脚本与 CLI 必须可执行 + 必须 LF ─────────────
+      - name: Fix executable bits
+        run: |
+          set -euo pipefail
+          chmod +x cmd/* app/mihomoctl app/status_server.py
+          # CRLF 会让 NAS 报 «/bin/bash^M: bad interpreter»，Python 侧也会语法错误
+          python3 - <<'PY'
+          import sys, pathlib
+          targets = [p for p in sorted(pathlib.Path('.').glob('cmd/*'))]
+          targets += [pathlib.Path('app/mihomoctl'), pathlib.Path('app/status_server.py'),
+                      pathlib.Path('manifest'), pathlib.Path('wizard/config'),
+                      pathlib.Path('app/ui/config')]
+          bad = [str(p) for p in targets if p.is_file() and b'\r' in p.read_bytes()]
+          if bad:
+              print('ERROR: 以下文件含 CRLF 换行：\n  ' + '\n  '.join(bad))
+              sys.exit(1)
+          print('CRLF check passed for', len(targets), 'files')
+          PY
+          ls -l cmd app/mihomoctl
+
       # ── 生成应用图标 (fnpack 需要根目录 ICON.PNG) ──────────────
       - name: 生成 ICON.PNG
         run: |

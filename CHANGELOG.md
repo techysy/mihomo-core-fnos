@@ -1,5 +1,78 @@
 # Changelog
 
+## [1.1.6] - 2026-11-27
+
+### 状态页弹窗：浏览器原生 → 页面内自定义对话框
+
+- **去掉 `confirm()`**：内核更新 / 面板更新此前用浏览器原生 `confirm`，在 fnOS 桌面里会由浏览器弹出一个跟页面样式无关、还带「192.168.x.x:9092 上的嵌入式页面显示」标题的系统框。现在全部改为页面内的模态对话框（同一套橙色主题、圆角卡片、遮罩），不再出现 `confirm` / `alert` / `prompt`
+- **三段式交互**：确认（说明版本跨度、体积、是否中断代理）→ 分步进度（下载 / 解压校验 / 替换 / 重启各步骤实时打勾，数据来自 `GET /api/task_status`）→ 结果（成功绿勾 / 失败红叉 + 失败步骤定位 + 「原配置 / 原内核未被改动」提示）
+- **可访问性与键盘**：`role="dialog"` + `aria-modal`，Esc 关闭确认框、回车触发主按钮、焦点自动落到主按钮并在关闭后归还；任务进行中遮罩不可点穿（防止误以为卡死而重复点）
+- **并发保护**：同一时刻只允许一个更新任务，重复点击直接返回 409 并提示「已有更新任务在进行中」；页面每 5 秒刷新时若任务在跑，行内显示「更新中…」而不是把按钮变回可点
+
+### CLI：新增 `app/mihomoctl`
+
+零依赖命令行工具，**不依赖状态页在线**（直接 import `status_server.py` 复用同一套引擎），也可 `--remote` 走 HTTP：
+
+```
+mihomoctl status / doctor / version          总览 · 体检 · 路径与版本
+mihomoctl config test|show                   内核侧 `mihomo -t` 校验 · 配置摘要
+mihomoctl sub show|set|clear|update          订阅查看 / 写入 / 清除 / 拉取（可 --restart）
+mihomoctl rules list|add|del|set|file        自定义规则（`file -` 从 stdin 批量覆盖）
+mihomoctl core check|update --yes            内核版本检查 · 热更新
+mihomoctl panel version|update --yes         面板版本 · 触发面板自更新
+mihomoctl logs 200 --grep ERROR              日志尾部 + 正则过滤
+mihomoctl start|stop|restart|doctor|cli      转调 cmd/main（同一套生命周期）
+mihomoctl api /proxies PUT '{"path":"…"}'    直通 Clash API
+```
+
+- `doctor` 把「为什么不能用」一次列清：内核 API / 代理端口 / 状态页端口是否真在应答、内核二进制、`config.yaml` 校验结果与关键设置、订阅与节点数、自定义规则所依赖的 `💬 Ai平台` 策略组是否存在、geo 数据、面板可达性、磁盘余量与写权限、残留临时文件、上游是否有新版，每项带修复建议；`--json` 供监控采集
+- 全局选项 `--json`（机器可读）、`--quiet`、`--yes`（破坏性操作确认）、`--timeout`、`--remote`、`--key`、`--data-dir`、`--port`；退出码 0 成功 / 1 失败 / 2 用法错误 / 3 连不上内核或状态页 / 4 需要 `--yes`
+- 本地模式与远程模式行为一致（远程自动轮询 `task_status` 打印进度），NAS 上跑本地、办公机上跑远程都行
+
+### 稳健性
+
+- **写配置不再可能写坏**：`config.yaml` 改为「临时文件 + fsync + `os.replace`」原子落盘；订阅更新先写 `config.yaml.new`，**用 `mihomo -t` 校验通过才替换正式配置**，校验失败直接返回并保留原配置；热重载失败自动回滚旧配置并再次重载
+- **订阅内容判定**：返回 HTML（需登录 / 被拦截）、JSON、Base64 节点列表、空响应都会给出明确原因并中止，而不是把垃圾写进 `config.yaml`
+- **端口与 `allow-lan` 强制**：原实现用 `re.sub` 改写订阅里已有的行，订阅**缺行时不补**（缺 `allow-lan` 会导致局域网设备断连）。现在缺失即插入，`mixed-port` / `port` / `socks-port` / `external-controller` / `allow-lan` 五项一律强制到位
+- **自定义规则注入幂等**：重复注入不再产生第二条 `RULE-SET,custom` 与重复 provider（原实现每次订阅刷新都可能追加）；规则写入同样原子化，并做类型规范化（`ip-cidr,…` → `IP-CIDR,…`）、去重、拒绝含换行 / 超长 / 空输入
+- **内核热更新支持 ARM 等架构**：原实现硬编码 `mihomo-linux-amd64`，ARM 设备必然失败。现按 `platform.machine()` 映射并以上游 release 资产清单为准（`aarch64→arm64`、`armv7l→armv7/armv6`、`loongarch64`、`riscv64`、`mips64` 等），清单里没有适配包时**在下载前**就明确拒绝；可用 `MIHOMO_CORE_ARCH` 手工指定
+- **下载与网络**：流式下载 + 体积上限（内核 64MB / 订阅 8MB）+ 失败重试退避，避免超大响应打爆内存；GitHub release 查询结果缓存 90 秒，一次「检查 + 更新」只打一次 API（减少 403 限流）
+- **下载源不可被客户端指定**：`POST /api/update_core` 忽略请求体，只使用服务端查询到的地址（原先接受 `checked.url`，局域网内可诱导 NAS 下载并执行任意二进制）
+- **任务脏状态回收**：进程被杀导致任务卡在 running 时，超过 10 分钟自动回收，不会永久占用互斥槽
+- **cmd/main 生命周期**：`DATA_DIR` 未创建就 `exec 2>>` 的问题修正（原先日志重定向静默失败）；启动加 `flock`（无 flock 时用 `mkdir` 原子锁 + 脏锁回收）串行化，fnOS 并发调用不会重复拉起内核；就绪等待带超时且能识别「进程启动后立即退出」；停止与端口清理**只按本应用路径匹配**，不再 `pkill -f mihomo` / `fuser -k` 误杀同机其他 mihomo / Clash 实例；修正 `upgrade_init` → `cmd/main stop` 把自己父进程杀掉导致 fnOS 看到 137 的问题；新增 `doctor` / `cli` 子命令入口；端口从 `MIHOMO_*_PORT` 读取而非写死
+- **cmd/config_callback**：订阅链接校验（必须 http/https、限长、清洗空白与 CR）、名称过滤 `|` 与换行（避免破坏 `名称|链接` 存储格式）、原子写入；保存后放**后台**拉取生效，慢订阅源不再卡住 App Center 保存
+- **cmd/uninstall_callback / upgrade_init**：改为按 PID 文件 + 本应用路径精确清理，保留数据目录与配置；清理锁文件与残留临时文件
+- **可选 API 密钥**：`MIHOMO_STATUS_KEY` 设置后，所有会改状态的接口需要 `X-Api-Key`（或 `?key=`，页面自动读取），只读状态接口保持开放；未授权返回 401 并在页面给出填写指引
+- **HTTP 层**：请求体统一限长并读完（keep-alive 下不读完会让下一个请求错位）、坏 JSON / 数组 body / 超限 body 返回 400、非法 `tail` 参数容错、业务失败统一用 `ok:false` + 200（忙 409 / 未授权 401 / 入参 400 才用非 200，便于 `curl -f` 与监控区分）、handler 异常不再刷到 stdout
+- **端口可配置**：`MIHOMO_PROXY_PORT` / `MIHOMO_API_PORT` 贯通到状态页与订阅改写；非法值回退默认而不是让状态页起不来
+- **打包与换行符**：新增 `.gitattributes` 强制 `cmd/*`、`app/*.py`、`manifest` 等为 LF（Windows 上 `core.autocrlf=true` 检出会带 CRLF，NAS 上直接 `/bin/bash^M: bad interpreter`）；CI 增加权限位修正与 CRLF 检查步骤
+- CLI 输出强制 UTF-8：NAS 上 `LANG=C` 时中文不再抛 `UnicodeEncodeError`
+
+### 测试
+
+- 新增 `scripts/selftest.py`：**离线自测**（不联网、不需要 NAS），用假 GitHub / 假面板 / 假内核 / 假订阅源覆盖 125 项断言 —— 订阅改写与校验闸门、原子写盘与回滚、规则注入幂等与 YAML 结构合法性、内核热更新各失败分支（截断 / 非内核内容 / 限流 / 非 JSON）、体积上限、任务互斥与脏状态回收、接口状态码约定与鉴权、keep-alive、页面不含原生弹窗、CLI 本地与远程模式及退出码。随机空闲端口 + 临时目录，可重复运行
+- 新增 `.github/workflows/tests.yml`：push / PR 时在 x86 与 ARM 两个 runner 上跑语法检查、LF / NUL 检查、原生弹窗检查与上述自测
+- 修掉自测过程中发现的真实缺陷：订阅里没有 `rules:` 段时注入会产生**悬空列表项**（配置无法加载）；provider 的 `path` 用双引号包裹时 Windows 路径的反斜杠会被 YAML 当转义（改为单引号标量）
+- `cmd/main` 的订阅兜底路径不再自带一份改写逻辑（与状态页两份实现各自漂移正是上面那个 bug 的来源），改为直接 import `status_server` 的引擎
+
+### 新增 / 变更接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | 新增：轻量健康检查（版本、内核/面板版本、架构、是否需要密钥） |
+| GET | `/api/task_status?name=` | 新增：任务分步进度（`core` / `subscription` / `panel`），供模态框轮询 |
+| GET | `/api/core_check` | 新增：只查上游版本不下载（含 `arch` / `asset` / `size` / `uptodate`） |
+| GET | `/api/logs?tail=` | 新增：日志尾部 |
+| POST | `/api/config_test` | 新增：内核侧 `mihomo -t` 校验当前配置 |
+| GET | `/api/update_subscription` | 仍可用（**已弃用**，响应带 `deprecated` 提示），推荐 `POST` |
+| GET | `/api/update_core` | 仍可用（**已弃用**），推荐 `POST`；忽略请求体 |
+| POST | `/api/update_subscription` | 新增 POST 形式（会改状态的动作应有的动词） |
+| POST | `/api/update_core` | 新增 POST 形式；**忽略请求体**，下载源只能由服务端查询 |
+| POST | `/api/custom_rules` | 支持 `action: add/remove/set` 与 `rules[]` 批量；新增 `DELETE /api/custom_rules?rule=` |
+| GET | `/api/status` | 新增 `panel_version` / `custom_rules` / `arch` / `data_dir` / `proxy_port` / `api_port` / `status_port` / `tasks` / `auth` |
+
+> 兼容性：两个更新接口保留 GET 入口（旧脚本与 cron 仍可用），只是响应里多一个 `deprecated` 字段提示改用 POST；后续版本可能移除。
+
 ## [1.1.5] - 2026-09-02
 
 - **面板版本显示 + 一键更新**：状态页「内核状态」新增「面板版本」行（紧跟内核版本下方），显示 MetaCubeXD 面板版本（读面板 `/__version`）；点击版本号无感触发面板更新（调面板 `POST /upgrade`，面板自身下载上游 gh-pages 替换 www 并保留 config.js，不中断代理）。配合 metacubexd-fnos 的面板更新接口使用
