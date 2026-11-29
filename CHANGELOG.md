@@ -47,10 +47,11 @@ mihomoctl api /proxies PUT '{"path":"…"}'    直通 Clash API
 - **端口可配置**：`MIHOMO_PROXY_PORT` / `MIHOMO_API_PORT` 贯通到状态页与订阅改写；非法值回退默认而不是让状态页起不来
 - **打包与换行符**：新增 `.gitattributes` 强制 `cmd/*`、`app/*.py`、`manifest` 等为 LF（Windows 上 `core.autocrlf=true` 检出会带 CRLF，NAS 上直接 `/bin/bash^M: bad interpreter`）；CI 增加权限位修正与 CRLF 检查步骤
 - CLI 输出强制 UTF-8：NAS 上 `LANG=C` 时中文不再抛 `UnicodeEncodeError`
+- **内核版本比较语义化**：检查更新与热更新按语义化版本元组比较（此前按字符串相等），本地版本高于上游时提示「无需更新」并阻止热更新降级，当前版本未知时给出明确提示
 
 ### 测试
 
-- 新增 `scripts/selftest.py`：**离线自测**（不联网、不需要 NAS），用假 GitHub / 假面板 / 假内核 / 假订阅源覆盖 125 项断言 —— 订阅改写与校验闸门、原子写盘与回滚、规则注入幂等与 YAML 结构合法性、内核热更新各失败分支（截断 / 非内核内容 / 限流 / 非 JSON）、体积上限、任务互斥与脏状态回收、接口状态码约定与鉴权、keep-alive、页面不含原生弹窗、CLI 本地与远程模式及退出码。随机空闲端口 + 临时目录，可重复运行
+- 新增 `scripts/selftest.py`：**离线自测**（不联网、不需要 NAS），用假 GitHub / 假面板 / 假内核 / 假订阅源覆盖 128 项断言 —— 订阅改写与校验闸门、原子写盘与回滚、规则注入幂等与 YAML 结构合法性、内核热更新各失败分支（截断 / 非内核内容 / 限流 / 非 JSON）、体积上限、任务互斥与脏状态回收、接口状态码约定与鉴权、keep-alive、页面不含原生弹窗、CLI 本地与远程模式及退出码。随机空闲端口 + 临时目录，可重复运行
 - 新增 `.github/workflows/tests.yml`：push / PR 时在 x86 与 ARM 两个 runner 上跑语法检查、LF / NUL 检查、原生弹窗检查与上述自测
 - 修掉自测过程中发现的真实缺陷：订阅里没有 `rules:` 段时注入会产生**悬空列表项**（配置无法加载）；provider 的 `path` 用双引号包裹时 Windows 路径的反斜杠会被 YAML 当转义（改为单引号标量）
 - `cmd/main` 的订阅兜底路径不再自带一份改写逻辑（与状态页两份实现各自漂移正是上面那个 bug 的来源），改为直接 import `status_server` 的引擎

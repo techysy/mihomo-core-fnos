@@ -794,6 +794,15 @@ def latest_release_cached(force=False):
     return rel
 
 
+def ver_tuple(v):
+    """把版本号解析成可比较的元组；无法解析的片段按 0 处理。"""
+    out = []
+    for part in re.split(r"[.\-+]", (v or "").strip().lstrip("v")):
+        m = re.match(r"^(\d+)", part)
+        out.append(int(m.group(1)) if m else 0)
+    return tuple(out or [0])
+
+
 def do_core_check(task=None):
     """只查版本，不下载。"""
     cur = core_version() or api_version()
@@ -805,12 +814,22 @@ def do_core_check(task=None):
         return {"ok": False, "message": "检查更新失败: %s%s" % (e, hint)}
     except Exception as e:
         return {"ok": False, "message": "检查更新失败: %s" % e}
-    uptodate = bool(cur) and cur == rel["version"]
-    return {"ok": True, "current": cur, "latest": rel["version"], "tag": rel["tag"],
+    latest = rel["version"]
+    behind = bool(cur) and ver_tuple(cur) < ver_tuple(latest)
+    ahead = bool(cur) and ver_tuple(cur) > ver_tuple(latest)
+    uptodate = bool(cur) and not behind
+    if not cur:
+        msg = "当前版本未知，最新 v%s" % latest
+    elif uptodate and not ahead:
+        msg = "已是最新版本 v%s" % cur
+    elif ahead:
+        msg = "当前 v%s 高于上游 v%s（无需更新）" % (cur, latest)
+    else:
+        msg = "v%s → v%s" % (cur, latest)
+    return {"ok": True, "current": cur, "latest": latest, "tag": rel["tag"],
             "arch": rel["arch"], "asset": rel["asset"], "url": rel["url"],
-            "size": rel["size"], "uptodate": uptodate,
-            "message": ("已是最新版本 v%s" % cur) if uptodate
-            else ("v%s → v%s" % (cur or "?", rel["version"]))}
+            "size": rel["size"], "uptodate": uptodate, "ahead": ahead,
+            "message": msg}
 
 
 def do_update_core(task=None):
@@ -837,8 +856,8 @@ def do_update_core(task=None):
     except Exception as e:
         return {"ok": False, "message": "检查更新失败: %s" % e}
     tag, new_ver, url = rel["tag"], rel["version"], rel["url"]
-    if cur == new_ver:
-        return {"ok": True, "message": "已是最新版本 v%s" % cur, "version": cur, "uptodate": True}
+    if ver_tuple(cur) >= ver_tuple(new_ver):
+        return {"ok": True, "message": "已是最新版本 v%s" % (cur or new_ver), "version": cur, "uptodate": True}
     tmp_gz = os.path.join(DATA_DIR, "mihomo.new.gz")
     tmp_bin = os.path.join(DATA_DIR, "mihomo.new")
     cleanup_tmp(tmp_gz, tmp_bin)

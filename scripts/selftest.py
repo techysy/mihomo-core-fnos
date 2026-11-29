@@ -460,6 +460,19 @@ def test_engine(rep, tmp):
             chk = S.do_core_check()
             rep.check("已是最新", chk.get("uptodate") is True, "uptodate=true", str(chk)[:160])
 
+            # 8b) 本地版本高于上游：不误报、热更新不降级
+            write_fake_kernel(core, "10.0.0")
+            S._RELEASE_CACHE.update(ts=0.0, rel=None)
+            chk = S.do_core_check()
+            rep.check("本地高于上游无需更新",
+                      chk.get("uptodate") is True and chk.get("ahead") is True
+                      and "高于上游" in (chk.get("message") or ""),
+                      "uptodate=true ahead=true", str(chk)[:160])
+            r = S.do_update_core()
+            rep.check("高于上游时热更新跳过下载",
+                      r.get("ok") and r.get("uptodate") is True, "ok=true", str(r)[:160])
+            rep.eq("内核未被降级", S.core_version(), "10.0.0")
+
             # 9) 下载被截断 → 保留原内核
             write_fake_kernel(core, FAKE_OLD_VER)
             gh.mode = "truncated"
