@@ -90,7 +90,7 @@ fnapp install /path/to/mihomo-core-1.0.3-iframe.fpk
 
 ### 第二步：打开内置的 MetaCubeXD 面板
 
-1. 点桌面图标 **Mihomo 面板**，或访问：
+1. 打开桌面 **Mihomo Core** 状态页，点底部「**打开控制面板**」，或浏览器直接访问：
    ```
    http://<你的NAS-IP>:9090/ui/
    ```

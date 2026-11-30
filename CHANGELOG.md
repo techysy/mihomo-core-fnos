@@ -13,7 +13,7 @@ MetaCubeXD 面板改由 **mihomo 内核自带的 `external-ui`** 托管，与 Cl
 - **安全解压**：拒绝越界路径与符号链接/设备文件、限制解压总量（与内核 `component/updater` 的 `untgz` 同口径），单顶层目录布局（`dist/`）自动剥平；整目录原子替换，失败回滚
 - **版本标记在 ui 之外**：写 `<数据目录>/ui.version` 而不是 `ui/.version` —— 内核按「目录是否为空」决定要不要自动下载，标记文件混进去会让它误判已有面板
 - **订阅刷新不丢面板**：`transform_subscription` 一并强制 `external-ui`（订阅返回的是整份新配置，不强制就会随每次更新丢失）
-- **桌面图标**：fnOS 每个 fpk 只能注册一个桌面图标（`desktop_applaunchname` 必须等于 `<appname>.Application`，已在 NAS 上核对 15 个已装应用确认），所以把唯一的图标改成面板入口，并换用 **MetaCubeXD 官方 logo**（`app/ui/images/panel_{64,128,256}.png`，取自上游 `pwa-512x512.png`）—— 原来的深蓝底白 M 看不出是什么；图标端口指向状态页 `:9092/ui/`，与 `service_port` 保持一致（NAS 上所有应用的这两个值都相同，避免打包校验风险）
+- **桌面图标**：fnOS 每个 fpk 只能注册一个桌面图标（`desktop_applaunchname` 必须等于 `<appname>.Application`，已在 NAS 上核对 15 个已装应用确认），做不出「状态页 + 面板」两个图标。图标仍打开我们自己的状态页（`:9092/`），面板由页面内「打开控制面板」按钮**新窗口**打开（`window.open` 按当前主机名拼 `:9090/ui/`，iframe 内嵌面板会把后端探测落到 `127.0.0.1:9090` 连不上，实测踩坑后定为新窗口方案）；图标图形换用 **MetaCubeXD 官方 logo**（`app/ui/images/panel_{64,128,256}.png`，取自上游 `pwa-512x512.png`）—— 原来的深蓝底白 M 看不出是什么
 - **状态页 `/ui/` 入口**：内核已挂载面板时 302 跳到 `http://<请求主机名>:9090/ui/`（主机名沿用请求头，localhost / 域名 / IPv6 都不会跳错）；尚未挂载时回落状态页并在顶部提示「点面板版本安装」，比把用户丢给一个空白页有用
 - **状态页底部**：删掉 metacubexd-fnos 的 GitHub 下载链接与「填 API 地址」提示，改为「打开控制面板」按钮
 - **`external-ui` 路由只在内核启动时注册**：`PUT /configs` 走 `executor.ApplyConfig`，不重新注册 `/ui`（只有启动时的 `hub.ApplyConfig → applyRoute` 会 `SetUIPath`）—— 已读 mihomo 源码确认。因此首次挂面板需要重启内核一次，代码与文档都按这条真实行为实现；重启优先用内核自带 `POST /restart`（原地 re-exec，状态页进程不受影响），`cmd/main restart` 只作兜底（它会连状态页一起停掉，进行中的请求就断了）

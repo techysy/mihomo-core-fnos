@@ -47,11 +47,8 @@ An fnOS app: **standalone mihomo proxy core** (auto-start) with the **MetaCubeXD
 
 1. Download `mihomo-core-x.x.x.fpk` from [Releases](https://github.com/techysy/mihomo-core-fnos/releases)
 2. Install it manually in fnOS App Center (license agreement shown)
-3. Open **Mihomo 面板** (the MetaCubeXD icon) on the desktop — the panel is served by the core itself, so it connects with no API address to fill in:
-   ```
-   http://<NAS-IP>:9090/ui/
-   ```
-   (fnOS registers only one desktop icon per app, so it points at the panel; the status page lives at `http://<NAS-IP>:9092`)
+3. Open **Mihomo Core** on the desktop (status page), then click **Open control panel** at the bottom — the panel is served by the core itself at `http://<NAS-IP>:9090/ui/` and connects with no API address to fill in
+   (fnOS registers only one desktop icon per app, so the icon goes to the status page; the panel is one click inside it)
 4. Add your nodes/subscription — mihomo-core loads them automatically
 
 > ⚠️ Use the **NAS LAN IP** (e.g. `192.168.31.101:9090`), not `127.0.0.1` (that's the user's own device).
