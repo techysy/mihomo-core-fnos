@@ -1760,14 +1760,11 @@ PAGE = """<!doctype html>
     <div class="row"><span class="k">订阅</span><span id="subs" class="v click" title="点击手动获取订阅">未配置</span></div>
     <div class="row"><span class="k">混合代理端口</span><span class="v">@@PROXY_PORT@@</span></div>
   </div>
-  <div class="card" style="text-align:center">
-    <button class="btn primary" id="openPanel" onclick="openPanel()" style="width:100%;padding:11px 16px;font-size:14px">打开控制面板</button>
-    <div class="meta-tip" style="margin-top:9px;color:#888;font-size:12.5px;line-height:1.7">
-      <span class="meta-full">MetaCubeXD 面板已内置在 @@API_PORT@@@@PANEL_PATH@@，与 API 同源，打开即连，无需填地址、无需另装面板应用<br>
-      点上方「面板版本」可检查并更新面板</span>
-      <span class="meta-short">面板内置在 @@API_PORT@@@@PANEL_PATH@@，打开即连<br>
-      点「面板版本」可检查更新</span>
-    </div>
+  <div class="card meta-tip" style="text-align:center;color:#888;font-size:13px;line-height:1.8">
+    <span class="meta-full">MetaCubeXD 面板已内置，<a href="javascript:void(0)" onclick="openPanel(event)" title="新窗口打开面板" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">打开控制面板</a>（与 API 同源，打开即连，无需填地址）<br>
+    点上方橙色「面板版本」可检查并更新面板</span>
+    <span class="meta-short"><a href="javascript:void(0)" onclick="openPanel(event)" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">打开控制面板</a>（内置，打开即连）<br>
+    点「面板版本」可检查更新</span>
   </div>
 </div>
 
@@ -2019,11 +2016,16 @@ async function api(path, method, payload){
   return d;
 }
 
-/* ── 打开内置面板 ─────────────────────────────── */
-function openPanel(){
-  var el = document.getElementById('openPanel');
-  if(el){ el.disabled = true; setTimeout(function(){ el.disabled = false; }, 800); }
-  window.open(PANEL_URL, '_blank', 'noopener');
+/* ── 打开内置面板（高亮文字入口，新窗口） ───────── */
+function openPanel(ev){
+  // iframe 里 window.open 可能被拦：弹窗被挡时退化为当前页跳转，至少能进面板
+  var w = null;
+  try{ w = window.open(PANEL_URL, '_blank', 'noopener'); }catch(e){ w = null; }
+  if(!w){ location.href = PANEL_URL; return; }
+  if(ev && ev.target && ev.target.style){
+    var el = ev.target, old = el.style.opacity;
+    el.style.opacity = '.55'; setTimeout(function(){ el.style.opacity = old; }, 250);
+  }
 }
 
 /* ── 三个可点击操作 ─────────────────────────────── */

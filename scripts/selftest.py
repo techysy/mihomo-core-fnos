@@ -965,7 +965,9 @@ def test_http(rep, tmp):
         rep.check("Esc / 回车键盘支持", "Escape" in page and "Enter" in page)
 
         # 面板统一网关：入口是打开 /ui，不再引导安装独立面板应用
-        rep.check("页面有打开控制面板按钮", "openPanel()" in page and "打开控制面板" in page)
+        rep.check("页面有打开控制面板链接（高亮文字，非大按钮）",
+              "openPanel(event)" in page and "打开控制面板" in page
+              and 'id="openPanel"' not in page)
         rep.check("面板地址指向内核 /ui", "/ui/" in page, "含 /ui/", "")
         rep.check("面板 URL 用当前主机名", "location.hostname" in page,
                   "用 location.hostname 拼面板地址", "")
