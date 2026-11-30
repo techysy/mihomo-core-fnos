@@ -153,6 +153,12 @@ jobs:
             python3 scripts/gen_icon.py .
           fi
           ls -lh ICON.PNG ICON_256.PNG
+          # 桌面窗口图标必须随包存在（app/ui/config 引用 images/icon_{0}.png）；
+          # 缺失时 v1.1.6 及之前桌面标题栏显示破图占位
+          for f in app/ui/images/icon_64.png app/ui/images/icon_128.png app/ui/images/icon_256.png; do
+            [ -f "$f" ] || { echo "ERROR: 缺少桌面图标 $f"; exit 1; }
+          done
+          ls -lh app/ui/images/
 
       # ── 打包 (url + iframe 双变体) ───────────────────────────
       - name: Remove symlinks

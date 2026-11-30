@@ -523,10 +523,10 @@ def cmd_doctor(be, ui, args):
         findings.append((L_OK, "MetaCubeXD 面板", "v%s" % pv, ""))
     elif port_open(9091):
         findings.append((L_WARN, "MetaCubeXD 面板", ":9091 在监听但 /__version 无响应",
-                         "面板版本过旧，升级 metacubexd-fnos"))
+                         "面板版本过旧（无版本接口），升级 metacubexd-fnos ≥ v1.271.0"))
     else:
         findings.append((L_WARN, "MetaCubeXD 面板", ":9091 未响应",
-                         "控制面板需安装 metacubexd-fnos"))
+                         "面板是独立应用（metacubexd-fnos），需单独安装；已装请确认其在运行"))
 
     # 8) 磁盘 / 权限（仅本地）
     if be.local and data_dir:
@@ -779,7 +779,8 @@ def cmd_panel(be, ui, args):
         if args.json:
             print(json.dumps({"ok": bool(v), "version": v}, ensure_ascii=False))
         else:
-            ui.say("面板版本: " + ("v%s" % v if v else ui.warn("未检测到（面板 :9091 未响应）")))
+            ui.say("面板版本: " + ("v%s" % v if v else
+                                   ui.warn("未检测到（面板 :9091 未响应；metacubexd-fnos 需单独安装且 ≥ v1.271.0）")))
         return EXIT_OK if v else EXIT_FAIL
     if args.sub == "update":
         if not args.yes:

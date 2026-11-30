@@ -21,7 +21,8 @@ config.yaml
 __pycache__/
 *.pyc
 
-# 图标 (可从 mihomo-panel 复制)
+# 打包用根目录图标 (打包前由 scripts/gen_icon.py 生成)
 ICON.PNG
 ICON_256.PNG
-app/ui/images/
+# app/ui/images/ 必须提交 — app/ui/config 引用 images/icon_{0}.png，
+# 缺了它桌面窗口图标是破图 (1.1.6 及之前整个目录被忽略导致 fpk 里没有图标)

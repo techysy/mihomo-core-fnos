@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.7] - 2026-11-30
+
+### 修复
+
+- **桌面窗口图标破图**：`app/ui/config` 引用的 `images/icon_{0}.png` 自始不在包内（`app/ui/images/` 整个目录被 gitignore 排除，CI 只生成根目录的 ICON.PNG / ICON_256.PNG），fnOS 桌面标题栏一直显示破图占位。现提交 `app/ui/images/icon_{64,128,256}.png`（`scripts/gen_icon.py` 按尺寸生成，深蓝底白 M 与应用中心图标同一设计），`.gitignore` 放行该目录，打包 workflow 增加缺图标即失败的校验
+- **内核版本显示 `vv1.19.34`**：mihomo Clash API `/version` 返回值自带 `v` 前缀，前端再拼一次变双 `v`。新增 `normalize_version()` 在服务端统一去前缀（`api_version` / `status_payload` / `panel_version` / `ver_tuple` 四处收敛），前端「v + 版本」逻辑不变；顺带修复热更新就绪等待 `_wait_core_ready` 拿带前缀值与去前缀期望值做全等比较、更新成功也误报「状态 API 尚未就绪」的隐藏 bug
+- **面板版本「未检测到」提示不明**：MetaCubeXD 面板是独立套件（metacubexd-fnos，:9091），未安装 / 未启动 / 套件过旧（< v1.271.0 没有 `/__version` 接口）时状态页都只显示「未检测到」。状态页悬停提示与 mihomoctl doctor / panel version 文案补充明确原因与处理办法（状态页底部橙色文字直达 [releases 下载页](https://github.com/techysy/metacubexd-fnos/releases/latest)）
+
 ## [1.1.6] - 2026-11-27
 
 ### 状态页弹窗：浏览器原生 → 页面内自定义对话框

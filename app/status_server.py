@@ -44,7 +44,7 @@ PROXY_PORT = str(_port_env("MIHOMO_PROXY_PORT", 7890))
 API_PORT = str(_port_env("MIHOMO_API_PORT", 9090))
 CLASH_API = os.environ.get("MIHOMO_CLASH_API", "http://127.0.0.1:%s" % API_PORT)
 PANEL_API = os.environ.get("MIHOMO_PANEL_API", "http://127.0.0.1:9091")
-APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.1.6")
+APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.1.7")
 # 可选：设置后所有「会改状态」的接口需要 X-Api-Key 请求头或 ?key= 查询参数
 API_KEY = os.environ.get("MIHOMO_STATUS_KEY", "").strip()
 # 跳过 `mihomo -t` 配置校验（校验本身不可用时逃生用，默认不跳过）
@@ -351,10 +351,17 @@ def core_version(timeout=10):
     return m.group(1) if m else ""
 
 
+def normalize_version(v):
+    """去掉版本号自带的 v/V 前缀（mihomo /version 返回 'v1.19.34'）。
+
+    全项目约定：版本字段一律存不带前缀的数字串，显示时才由前端拼 'v'。
+    """
+    return (v or "").strip().lstrip("vV")
+
 def api_version():
-    """读 Clash API 报告的运行版本。"""
+    """读 Clash API 报告的运行版本（不带 v 前缀）。"""
     v = clash_api("/version", timeout=4) or {}
-    return v.get("version", "") or ""
+    return normalize_version(v.get("version", ""))
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -797,7 +804,7 @@ def latest_release_cached(force=False):
 def ver_tuple(v):
     """把版本号解析成可比较的元组；无法解析的片段按 0 处理。"""
     out = []
-    for part in re.split(r"[.\-+]", (v or "").strip().lstrip("v")):
+    for part in re.split(r"[.\-+]", normalize_version(v)):
         m = re.match(r"^(\d+)", part)
         out.append(int(m.group(1)) if m else 0)
     return tuple(out or [0])
@@ -988,7 +995,7 @@ def panel_version():
     try:
         raw = http_get(PANEL_API + "/__version", timeout=5, retries=0)
         d = json.loads(raw.decode("utf-8", "replace"))
-        return d.get("version", "") or ""
+        return normalize_version(d.get("version", ""))
     except Exception:
         return ""
 
@@ -1119,7 +1126,7 @@ def status_payload():
     return {
         "ok": ver is not None,
         "app_version": APP_VERSION,
-        "version": (ver or {}).get("version", ""),
+        "version": normalize_version((ver or {}).get("version", "")),
         "mode": (cfg or {}).get("mode", ""),
         "proxies": len((proxies or {}).get("proxies", {}) or {}),
         "rules": len(rules_api.get("rules", []) or []),
@@ -1250,6 +1257,7 @@ PAGE = """<!doctype html>
 
 <script>
 var HOST = '@@HOST@@', API_PORT = '@@API_PORT@@', PROXY_PORT = '@@PROXY_PORT@@';
+var PANEL_API = '@@PANEL@@';
 var BRAND_COLOR = '@@BRAND@@';
 var API_KEY = new URLSearchParams(location.search).get('key') || '';
 
@@ -1456,7 +1464,7 @@ function resultBody(res, fin){
   if(res.version) extra.push('新版本 <code>v' + esc(res.version) + '</code>');
   if(res.current && res.latest) extra.push('<code>v' + esc(res.current || '?') + ' → v' + esc(res.latest) + '</code>');
   if(res.nodes != null) extra.push('节点 ' + esc(res.nodes));
-  if(res.panel_version) extra.push('面板 <code>' + esc(res.panel_version) + '</code>');
+  if(res.panel_version) extra.push('面板 <code>v' + esc(res.panel_version) + '</code>');
   if(res.rule) extra.push('规则 <code>' + esc(res.rule) + '</code>');
   if(res.reloaded === false && res.ok) extra.push('热重载未确认，稍后自动生效');
   if(fin && fin.detail) extra.push(esc(fin.detail));
@@ -1596,7 +1604,8 @@ async function load(){
         pv.textContent = '未检测到';
         pv.onclick = null;
         pv.style.color = '#999';
-        pv.title = '面板（@@PANEL@@）不可达，可点底部橙色文字安装';
+        pv.title = '未检测到 MetaCubeXD 面板（' + PANEL_API + ' 无响应）：' +
+          '面板是独立应用（metacubexd-fnos），需单独安装；若已装请确认其版本 ≥ v1.271.0 并在运行';
       }
     } else { pv.textContent = '更新中…'; pv.onclick = null; }
 
