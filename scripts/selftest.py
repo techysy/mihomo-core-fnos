@@ -787,6 +787,62 @@ def test_engine(rep, tmp):
             rep.check("自定义规则排在 MATCH 之前", 0 <= pos_c < pos_m,
                       "custom 在 MATCH 前", "%s / %s" % (pos_c, pos_m))
 
+            # 5e) 顶格 rules 序列（Miaogic 布局）：注入必须跟随兄弟项缩进，
+            #     否则同一序列混用缩进 → YAML「did not find expected key」
+            flat = ("proxies:\n  - name: a\n    type: ss\n    server: 1.2.3.4\n"
+                    "    port: 1\n    cipher: x\n    password: y\n"
+                    "rules:\n- RULE-SET,LocalAreaNetwork,直连\n- PROCESS-NAME,WeChat,直连\n"
+                    "- DOMAIN-SUFFIX,google.com,a\n")
+            out3 = S.inject_custom_rules(flat)
+            inj = [l for l in out3.split("\n") if "RULE-SET,custom" in l]
+            rep.eq("顶格 rules 只注入一条", len(inj), 1)
+            rep.check("注入行与兄弟项同为顶格（不缩进）",
+                      bool(inj) and inj[0].startswith("- RULE-SET,custom"),
+                      "顶格 - RULE-SET,custom", repr(inj[0]) if inj else "无")
+            # 注入后 rules: 块仍完整：原有三条 + custom 一条，且都顶格
+            rblock = out3.split("rules:\n", 1)[1].split("\n")
+            rlines = [l for l in rblock if l.startswith("- ")]
+            rep.eq("顶格 rules 条目数（含注入）", len(rlines), 4)
+            rep.check("rules 块没有被打断（custom 在原条目之间）",
+                      all(re.match(r"^-(\s|$)", l) for l in rlines), "全部顶格 - 开头",
+                      str(rlines)[:120])
+            # 缩进式 rules 仍走两空格（回归：不能把老布局改坏）
+            rep.check("缩进式 rules 仍用两空格注入",
+                      "\n  - RULE-SET,custom" in out2, "含两空格注入行",
+                      repr([l for l in out2.split("\n") if "custom" in l][:1]))
+
+            # 5f) 已有 block 式 rule-providers: 时必须把 custom provider 注进块内
+            #     （1.2.1 装机实测回归：注入正则漏行尾冒号 → provider 从未落进
+            #     真实订阅 → 「rule set [custom] not found」校验失败）
+            withrp = ("proxies:\n  - name: a\n    type: ss\n    server: 1.2.3.4\n"
+                      "    port: 1\n    cipher: x\n    password: y\n"
+                      "rules:\n  - MATCH\n"
+                      "rule-providers:\n  Lan:\n    type: http\n    url: 'https://x/l.txt'\n"
+                      "    path: ./l.list\n    interval: 86400\n"
+                      "proxy-groups:\n  - name: 🐟 漏网之鱼\n    type: select\n    proxies: [a]\n")
+            out4 = S.inject_custom_rules(withrp)
+            prov4 = out4[out4.find("rule-providers:"):]
+            rep.check("已有 rule-providers 块内注入 custom:",
+                      re.search(r"(?m)^  custom:\n    type: file", prov4) is not None,
+                      "两空格 custom + file 类型", prov4[:160])
+            rep.check("custom 块带 path 单引号标量",
+                      "path: '" in prov4[:400], "含 path: '<…>'", prov4[:200])
+            rep.check("既有成员 Lan 未被挤掉", "  Lan:" in prov4, "Lan 仍在", prov4[:120])
+            out4b = S.inject_custom_rules(out4)
+            rep.eq("重复注入幂等（provider+RULE-SET 都不叠加）", out4b.count("RULE-SET,custom"), 1)
+            rep.eq("provider 也不重复", out4b.count("\n  custom:"), 1)
+            # 顶格映射式 rule-providers（文本上与「块为空」无法区分）：保守放弃，
+            # 绝不留下指向不存在 rule-set 的悬空 RULE-SET
+            flatrp = ("rules:\n- MATCH\nrule-providers:\nLan:\n  type: http\n"
+                      "  url: 'https://x/l.txt'\n  path: ./l.list\n")
+            out5 = S.inject_custom_rules(flatrp)
+            rep.eq("顶格映射 rule-providers 时整体跳过注入", out5, flatrp)
+            # 无 rule-providers: 段 → 末尾新建整段（老路径回归）
+            out6 = S.inject_custom_rules("rules:\n  - MATCH\n")
+            rep.check("无 rule-providers 时整段新建",
+                      re.search(r"(?m)^rule-providers:\n  custom:\n    type: file", out6) is not None,
+                      "末尾新键+custom", out6[out6.find("rule-providers:"):][:100])
+
             # 6) 规则规范化 / 增删
             rep.eq("裸域名补类型", S.normalize_rule("example.com")[0], "DOMAIN-SUFFIX,example.com")
             rep.eq("小写类型归一", S.normalize_rule("  ip-cidr,1.2.3.0/24,cf ")[0], "IP-CIDR,1.2.3.0/24,cf")

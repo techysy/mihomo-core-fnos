@@ -55,7 +55,7 @@ PORT = _port_env("MIHOMO_STATUS_PORT", 9092)
 PROXY_PORT = str(_port_env("MIHOMO_PROXY_PORT", 7890))
 API_PORT = str(_port_env("MIHOMO_API_PORT", 9090))
 CLASH_API = os.environ.get("MIHOMO_CLASH_API", "http://127.0.0.1:%s" % API_PORT)
-APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.1")
+APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.2")
 # 可选：设置后所有「会改状态」的接口需要 X-Api-Key 请求头或 ?key= 查询参数
 API_KEY = os.environ.get("MIHOMO_STATUS_KEY", "").strip()
 # 跳过 `mihomo -t` 配置校验（校验本身不可用时逃生用，默认不跳过）
@@ -588,7 +588,10 @@ def transform_subscription(data):
     return inject_custom_rules(data)
 
 
-CUSTOM_RULE_LINE = "  - RULE-SET,custom,💬 Ai平台"
+# 注入的自定义规则条目文本；缩进由 _block_item_indent 按块内既有项现算，
+# 不能写死两空格（订阅顶格写 rules 序列时会让 YAML 混用缩进报错）。
+RULE_SET_CUSTOM = "RULE-SET,custom,💬 Ai平台"
+CUSTOM_RULE_INDENT = "  "
 
 
 def _yaml_path(value):
@@ -596,8 +599,22 @@ def _yaml_path(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def _log(msg):
+    """追加一行到应用日志（失败静默：日志不可写不该让注入流程抛异常）。"""
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (time.strftime("%F %T"), msg))
+    except Exception:
+        pass
+
+
 def _rules_block_range(lines):
-    """定位顶层 rules: 块的 [start, end) 行号；找不到返回 (None, None)。"""
+    """定位顶层 rules: 块的 [start, end) 行号；找不到返回 (None, None)。
+
+    序列项既可能是缩进的「  - xxx」，也可能与键同缩进顶格写「- xxx」
+    （YAML 都合法，Miaogic 就是顶格）：顶格的 `- ` 行属于本块，
+    顶格的「键:」行才是下一个顶层键。
+    """
     start = None
     for i, ln in enumerate(lines):
         if re.match(r"^rules\s*:", ln):
@@ -610,23 +627,50 @@ def _rules_block_range(lines):
         ln = lines[j]
         if ln.strip() == "" or ln.lstrip().startswith("#"):
             continue
-        if ln[0] not in (" ", "\t"):      # 顶格 = 下一个顶层键
+        if ln[0] not in (" ", "\t"):      # 顶格行
+            if re.match(r"-(\s|$)", ln):  # 顶格序列项：仍属于 rules: 块
+                continue
             end = j
             break
     return (start, end)
 
 
+def _block_item_indent(lines, start, end):
+    """块内既有序列项的缩进前缀（取第一个能看到的项）；没有项默认两空格。
+
+    插入行必须与兄弟项同缩进：订阅顶格写 `- 规则` 时插一行 `  - 规则`
+    会让 YAML 在同一序列里混用缩进，直接报 did not find expected key
+    （1.2.1 装机实测：Miaogic 顶格 rules 被注入撑坏，校验闸门拦下）。
+    """
+    for j in range(start, end):
+        m = re.match(r"^(\s*)-(\s|$)", lines[j])
+        if m:
+            return m.group(1)
+    return "  "
+
+
 def inject_custom_rules(data):
     """把 custom-rules.txt 作为 type: file 的 rule-provider 注入配置文本（幂等）。
 
-    只在 YAML 结构允许的位置插入列表项：
+    只在 YAML 结构允许的位置插入列表项，并且**跟随块内既有项的缩进**：
       - 有 rules: 块 → 插到块内 MATCH 兜底之前（没有 MATCH 就插到块尾）
       - 没有 rules: 块 → 新建一个 rules: 块
     否则会产生「没有父键的列表项」，配置直接加载失败。
+
+    顺序与不变式：先确保 `custom:` rule-provider 就位，再插 RULE-SET 行——
+    内核按名字找 rule-set，provider 没注进去时 RULE-SET 会报
+    「rule set [custom] not found」（1.2.1 装机实测：provider 注入正则漏了
+    行尾冒号，真实订阅的 rule-providers: 永远匹配不上，配置过不了校验）。
+    provider 无法安全注入时，宁可整体不改，也绝不留悬空 RULE-SET。
     """
     if not os.path.isfile(CUSTOM_RULES_PATH) or os.path.getsize(CUSTOM_RULES_PATH) == 0:
         return data
     try:
+        provider_ok = _ensure_custom_provider(data)
+        if provider_ok is None:
+            _log("inject_custom_rules: 无法安全注入 custom rule-provider，跳过本次注入（原配置不变）")
+            return data
+        data = provider_ok
         lines = data.split("\n")
         if "RULE-SET,custom" not in data:
             start, end = _rules_block_range(lines)
@@ -635,31 +679,76 @@ def inject_custom_rules(data):
                 while lines and lines[-1].strip() == "":
                     lines.pop()
                 lines.append("rules:")
-                lines.append(CUSTOM_RULE_LINE)
+                lines.append(CUSTOM_RULE_INDENT + RULE_SET_CUSTOM)
             else:
+                indent = _block_item_indent(lines, start, end)
+                line = indent + "- " + RULE_SET_CUSTOM
                 pos = end
                 for j in range(start, end):
                     if lines[j].strip().startswith("- ") and "MATCH" in lines[j]:
                         pos = j
                         break
-                lines.insert(pos, CUSTOM_RULE_LINE)
+                lines.insert(pos, line)
             data = "\n".join(lines)
-        has_provider = ("rule-providers:" in data and
-                        re.search(r"(?m)^  custom:", data))
-        if not has_provider:
-            block = ("\n  custom:\n    type: file\n    behavior: classical\n"
-                     "    format: text\n    path: %s\n" % _yaml_path(CUSTOM_RULES_PATH))
-            if re.search(r"(?m)^rule-providers\s*:", data):
-                # 用函数替换：路径里的反斜杠不能被当成转义（Windows / 手工测试时）
-                data = re.sub(r"(?m)^rule-providers[ \t]*$",
-                              lambda m: m.group(0) + block.rstrip("\n"), data, count=1)
-                if not data.endswith("\n"):
-                    data += "\n"
-            else:
-                data = data.rstrip("\n") + "\nrule-providers:" + block
         return data if data.endswith("\n") else data + "\n"
     except Exception:
         return data
+
+
+def _ensure_custom_provider(data):
+    """确保 rule-providers 下存在 `custom:`（type: file）条目，幂等。
+
+    返回新文本；已有 custom 时原样返回。识别不了块结构（顶格映射、
+    流式写法等罕见形态）时返回 None——调用方据此整体跳过注入，
+    宁可自定义规则这次不生效，也不留下指向不存在 rule-set 的 RULE-SET 行。
+    """
+    lines = data.split("\n")
+    rp = None
+    for i, ln in enumerate(lines):
+        if re.match(r"^rule-providers\s*:", ln):
+            rp = i
+            break
+    if rp is None:
+        # 没有 rule-providers: 段：末尾整段新建（缩进用默认两空格）
+        body = data.rstrip("\n") + "\nrule-providers:\n" + _custom_provider_block("  ")
+        return body if body.endswith("\n") else body + "\n"
+
+    # 扫描块成员：与首个缩进成员同缩进的「key:」才算一级成员
+    members = []                     # [(indent, key), ...]
+    for j in range(rp + 1, len(lines)):
+        ln = lines[j]
+        if ln.strip() == "" or ln.lstrip().startswith("#"):
+            continue
+        if not ln[0].isspace():
+            if not members:
+                # 键后第一个内容行就顶格：块为空或顶格映射（与「下一个顶层键」
+                # 文本上无法区分）。顶格映射嵌两空格成员会被解析进上一个成员
+                # 的值里——保守起见放弃注入。
+                return None
+            break                    # 正常块尾：遇到下一个顶层键
+        m = re.match(r"^([ \t]+)([A-Za-z_][\w-]*)\s*:", ln)
+        if not m:
+            if not members:
+                return None          # 首个内容行不是映射键（如 `- ` 序列）：不安全
+            continue
+        if not members or m.group(1) == members[0][0]:
+            members.append((m.group(1), m.group(2)))
+    item_indent = members[0][0] if members else "  "
+    if any(k == "custom" for _i, k in members):
+        return data                  # 已注入过（幂等）
+    # 紧跟键行插入：rule-providers 是映射，成员顺序无关紧要
+    block_lines = _custom_provider_block(item_indent).rstrip("\n").split("\n")
+    out = "\n".join(lines[:rp + 1] + block_lines + lines[rp + 1:])
+    return out if out.endswith("\n") else out + "\n"
+
+
+def _custom_provider_block(indent):
+    """custom rule-provider 的 YAML 文本块（成员缩进跟随 indent）。"""
+    return (indent + "custom:\n" +
+            indent + "  type: file\n" +
+            indent + "  behavior: classical\n" +
+            indent + "  format: text\n" +
+            indent + "  path: " + _yaml_path(CUSTOM_RULES_PATH) + "\n")
 
 
 def looks_like_clash_config(data):

@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.2] - 2026-11-30
+
+### 修复：订阅更新被自己写的规则注入撑坏
+
+装机实测（Miaogic 订阅 + 已有 custom-rules）点「订阅」刷新必失败，`mihomo -t` 报错。两处叠加的 bug：
+
+- **provider 注入正则漏了行尾冒号**：判断 `rule-providers:` 段是否存在用 `^rule-providers\s*:`（带冒号），实际插入却用 `^rule-providers[ \t]*$`（不带冒号）——真实订阅里该行永远以冒号结尾，匹配不上，`custom:` rule-provider 从未写进已有段（仅当订阅完全没有 rule-providers 段时才走整段新建的旁路侥幸生效）。rules 里的 `RULE-SET,custom` 于是指向不存在的 rule-set，内核报 `rules[N] rule set [custom] not found`
+- **注入行缩进写死两空格**：订阅把 rules 序列顶格写（`- RULE-SET,...` 与键同缩进，Miaogic 即如此）时，插入 `  - RULE-SET,...` 会让同一序列混用缩进，YAML 直接报 `did not find expected key`。注入行改为跟随块内兄弟项的实际缩进
+
+现改为**先确保 provider 就位、再插 RULE-SET 行**（顺序即不变式）；provider 块结构识别不了（顶格映射等罕见形态）时整体跳过注入并记日志——宁可自定义规则这次不生效，也绝不留悬空 RULE-SET 把整份配置送进校验闸门外。自测补 7 项回归（此前所有用例的订阅样例都没有已存在的 block 式 `rule-providers:` 段，出 bug 的分支从未被执行过），共 202 项。
+
 ## [1.2.1] - 2026-11-30
 
 ### 调整（装机反馈）
