@@ -444,6 +444,9 @@ def panel_tests(rep, S, gh, data):
         rep.check("没有多余的 dist 层", not os.path.isdir(os.path.join(ui_dir, "dist")),
                   "无 ui/dist", str(os.listdir(ui_dir))[:160])
         rep.eq("顶层目录包版本回读", S.panel_version(), "2099.3.0")
+        # 单顶层目录布局：内层搬走后外层 tmp 会空着留下，doctor 会报成残留临时文件
+        rep.eq("单顶层目录布局无 panel.new 残留",
+               [x for x in os.listdir(data) if x.startswith("panel.new")], [])
 
         # H) 上游没有面板资产：报错且面板保持不变
         gh.panel, gh.panel_tag = None, FAKE_PANEL_TAG

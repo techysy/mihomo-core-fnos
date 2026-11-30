@@ -1481,6 +1481,9 @@ def do_update_panel(task=None):
                 pass
         return {"ok": False, "message": "替换失败: %s" % e}
     shutil.rmtree(old_dir, ignore_errors=True)
+    # 单顶层目录布局时 root 是 tmp_dir 的子目录，搬走后 tmp_dir 会空着留下：
+    # doctor 按名字（*.new）会把它报成残留临时文件，这里一并清掉
+    shutil.rmtree(tmp_dir, ignore_errors=True)
     cleanup_tmp(tmp_tgz)
 
     step(4, "挂载 /ui 并回读版本…")
