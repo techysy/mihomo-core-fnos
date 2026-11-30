@@ -480,17 +480,31 @@ def panel_tests(rep, S, gh, data):
             psrv.shutdown()
             psrv.server_close()
 
-        # J) 体积上限
+        # J) 体积上限，且失败原因不被兜底通道覆盖
+        # 旧实现的坑（1.2.2 CI 实测）：HttpError（上限拒绝）被通用 except 接住后
+        # 继续走兜底代理通道，兜底的连接错误覆盖真实原因——用户看到
+        # 「下载失败: Connection refused」而不是「超过大小上限」。
+        # 开发机上这条路径会被 no_proxy=localhost,127.0.0.1 掩盖（循环地址的下载
+        # 目标静默绕过代理，两通道报同样的上限错），所以直接替身兜底 opener、
+        # 让它必然「拒连」，在任何平台都真实执行覆盖路径；不碰 no_proxy /
+        # http_proxy（清 no_proxy 会让其他请求被系统代理劫走，反而测不准）。
         old_max = S.MAX_PANEL_BYTES
+        old_opener = S._proxy_opener
         S.MAX_PANEL_BYTES = 200
+        class RefusingOpener(object):
+            def open(self, req, timeout=None):
+                raise ConnectionRefusedError(111, "Connection refused")
+        S._proxy_opener = lambda proxy_url: RefusingOpener()
         try:
             set_panel("2099.5.0")
             r = S.do_update_panel()
-            rep.check("超上限的包被拦下", not r.get("ok") and "上限" in (r.get("message") or ""),
+            rep.check("超上限的包被拦下且原因不被兜底错误覆盖",
+                      not r.get("ok") and "上限" in (r.get("message") or ""),
                       "含「上限」", str(r)[:200])
             rep.eq("超上限后面板版本不变", S.panel_version(), "2099.4.0")
         finally:
             S.MAX_PANEL_BYTES = old_max
+            S._proxy_opener = old_opener
 
         # K) 随包面板：安装即用，不必联网
         seed = os.path.join(S.APP_DIR, "panel-dist")

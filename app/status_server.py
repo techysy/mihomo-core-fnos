@@ -1133,6 +1133,12 @@ def http_download_panel(url, dest, timeout=300, max_bytes=None):
                 target = urllib.request.urlopen(req, timeout=timeout)
             got = _stream_to_file(target, dest, max_bytes)
             return got, label
+        except HttpError:
+            # 体积上限这类策略拒绝：换通道拿到的也是同一个文件，重试毫无意义；
+            # 继续走兜底通道只会让它的连接错误覆盖真实原因，用户看到
+            # 「下载失败: Connection refused」而不是「超过大小上限」（1.2.2 CI 实测）。
+            cleanup_tmp(dest)
+            raise
         except Exception as e:
             last = e
             cleanup_tmp(dest)
