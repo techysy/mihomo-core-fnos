@@ -852,6 +852,9 @@ def cmd_panel(be, ui, args):
             steps.append(msg if copied else ("跳过随包面板：%s" % msg))
         else:
             steps.append("面板文件已在位")
+        # 存量安装（面板早就装好）也要补状态页浮钮：函数幂等，已就位就不写
+        changed_btn, msg_btn = e.ensure_panel_home_button()
+        steps.append(msg_btn)
         if os.path.isfile(e.CONFIG_PATH):
             changed, ok, msg = e.ensure_external_ui()
             steps.append(("已注入 external-ui" if changed else msg) if ok else ("注入失败：" + msg))

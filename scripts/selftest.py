@@ -79,6 +79,10 @@ def build_panel_tgz(path, version=FAKE_PANEL_VER, evil=False, extra_dir=False):
                 "<body>panel</body></html>\n" % version)
     with open(os.path.join(payload, "_nuxt", "entry.js"), "w", encoding="utf-8") as f:
         f.write("console.log('panel %s')\n" % version)
+    # 上游包里就有 config.js（运行时配置，index.html 同步加载）：状态页浮钮的注入点
+    with open(os.path.join(payload, "config.js"), "w", encoding="utf-8") as f:
+        f.write("window.__METACUBEXD_CONFIG__ = {\n"
+                "  defaultBackendURL: '',\n  githubToken: '',\n}\n")
     if evil:
         with open(os.path.join(work, "escape.txt"), "w", encoding="utf-8") as f:
             f.write("should never be written\n")
@@ -511,6 +515,8 @@ def panel_tests(rep, S, gh, data):
         os.makedirs(seed, exist_ok=True)
         with open(os.path.join(seed, "index.html"), "w", encoding="utf-8") as f:
             f.write("<!doctype html><title>seeded</title>")
+        with open(os.path.join(seed, "config.js"), "w", encoding="utf-8") as f:
+            f.write("window.__METACUBEXD_CONFIG__ = { defaultBackendURL: '', }\n")
         with open(os.path.join(seed, ".panel-version"), "w", encoding="utf-8") as f:
             f.write("2099.9.9\n")
         shutil.rmtree(ui_dir, ignore_errors=True)
@@ -520,6 +526,10 @@ def panel_tests(rep, S, gh, data):
         rep.check("随包面板已装入", copied is True, "copied=true", msg)
         rep.eq("随包版本写入标记", S.panel_version(), "2099.9.9")
         rep.check("装入后面板判定为已安装", S.panel_installed() is True)
+        rep.check("随包装入也带上状态页浮钮",
+                  S.PANEL_HOME_BEGIN in open(os.path.join(ui_dir, "config.js"),
+                                             encoding="utf-8").read(),
+                  "config.js 含浮钮段", "")
         shutil.rmtree(seed, ignore_errors=True)
 
         # L) 订阅刷新必须保留 external-ui（否则面板随更新丢失）
@@ -533,6 +543,29 @@ def panel_tests(rep, S, gh, data):
                   all(k in d for k in ("panel_version", "panel_installed", "panel_served", "panel_path")),
                   "含 4 个字段", str(sorted(d))[:200])
         rep.eq("panel_path 为 /ui/", d.get("panel_path"), "/ui/")
+
+        # N) 状态页浮钮注入：幂等 / 端口变更重写不叠加 / 无 config.js 安全跳过
+        cfgjs = os.path.join(ui_dir, "config.js")
+        c2, m2 = S.ensure_panel_home_button()
+        rep.check("浮钮重复注入幂等（不再改动）", c2 is False, "changed=false", m2)
+        # 模拟改了状态页端口后重启：旧段端口失效，必须切除重写而不是叠加
+        stale = ("window.__METACUBEXD_CONFIG__ = { defaultBackendURL: '', }\n"
+                 + S.PANEL_HOME_BEGIN + "\n(function(){var x='http://h:9999/';})();\n"
+                 + S.PANEL_HOME_END + "\n")
+        with open(cfgjs, "w", encoding="utf-8") as f:
+            f.write(stale)
+        c3, m3 = S.ensure_panel_home_button()
+        body = open(cfgjs, encoding="utf-8").read()
+        rep.check("端口变更时重写浮钮段", c3 is True, "changed=true", m3)
+        rep.eq("旧端口段被切除（不叠加）", body.count(S.PANEL_HOME_BEGIN), 1)
+        rep.check("重写后不含失效端口", "h:9999" not in body, "无旧端口", body[-140:])
+        rep.check("重写后保留原配置对象", "__METACUBEXD_CONFIG__" in body,
+                  "config 仍在", body[:80])
+        # 面板还没装（无 config.js）：安全跳过、不抛异常
+        os.remove(cfgjs)
+        c4, m4 = S.ensure_panel_home_button()
+        rep.check("无 config.js 时安全跳过", c4 is False and "跳过" in m4,
+                  "changed=false 且说明", m4)
     finally:
         S.CLASH_API = orig_clash
         reset_panel_cache(S)
@@ -997,7 +1030,8 @@ def test_http(rep, tmp):
     key = "test-secret"
     env = dict(os.environ, MIHOMO_DATA_DIR=data, MIHOMO_STATUS_PORT=str(port),
                MIHOMO_CLASH_API="http://127.0.0.1:%d" % api_port,
-               MIHOMO_STATUS_KEY=key, PYTHONIOENCODING="utf-8")
+               MIHOMO_STATUS_KEY=key, MIHOMO_LAN_IP="198.51.100.7",
+               PYTHONIOENCODING="utf-8")
     srv = subprocess.Popen([sys.executable, "-I", os.path.join(APP, "status_server.py")], env=env)
     time.sleep(1.5)
 
@@ -1024,8 +1058,22 @@ def test_http(rep, tmp):
         import http.client
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         c.request("GET", "/")
-        page = c.getresponse().read().decode("utf-8")
+        r = c.getresponse()
+        page = r.read().decode("utf-8")
+        root_status = r.status
         c.close()
+        # 桌面图标进面板后，面板浮钮指回 :9092/ —— 所以「/」必须就是状态页本身。
+        # 若哪天把「/」改成 302 进面板，浮钮就会形成 面板→/→面板 的死循环
+        # （v1.2.3 定为「面板即主页」时的命门，钉成断言）。
+        rep.eq("根路径「/」直接给状态页（不跳面板，浮钮才不死循环）", root_status, 200)
+        src = open(os.path.join(APP, "status_server.py"), encoding="utf-8").read()
+        home_line = [l for l in src.splitlines() if "var HOME = 'http://" in l]
+        # 端口后面必须紧跟根路径：写成 /ui/ 就会 面板→/ui/→面板 死循环
+        rep.check("浮钮目标是状态页根路径「/」（端口后不带 /ui）",
+                  len(home_line) == 1
+                  and re.search(r"var HOME = .*:%d/';\s*$", home_line[0]) is not None
+                  and "/ui" not in home_line[0],
+                  "…':%d/';", home_line[0].strip() if home_line else "未找到")
         native = re.findall(r"(?<![\w.$])(?:window\.)?(?:confirm|alert|prompt)\s*\(", page)
         rep.eq("页面不含原生 confirm/alert/prompt", native, [])
         rep.check("页面含自定义模态框", "var Modal" in page and 'id="mask"' in page)
@@ -1034,10 +1082,10 @@ def test_http(rep, tmp):
         rep.check("任务进行中禁止关闭", "dismissible: false" in page)
         rep.check("Esc / 回车键盘支持", "Escape" in page and "Enter" in page)
 
-        # 面板统一网关：入口是打开 /ui，不再引导安装独立面板应用
-        rep.check("页面有打开控制面板链接（高亮文字，非大按钮）",
-              "openPanel(event)" in page and "打开控制面板" in page
-              and 'id="openPanel"' not in page)
+        # 面板统一网关：入口是打开 /ui，红字直接给面板名（装机反馈：不要「打开控制面板」泛指）
+        rep.check("页面有 MetaCubeXD 文字链接（高亮，非大按钮）",
+              "openPanel(event)" in page and ">MetaCubeXD</a>" in page
+              and 'id="openPanel"' not in page and "打开控制面板" not in page)
         rep.check("面板地址指向内核 /ui", "/ui/" in page, "含 /ui/", "")
         rep.check("面板 URL 用当前主机名", "location.hostname" in page,
                   "用 location.hostname 拼面板地址", "")
@@ -1124,6 +1172,32 @@ def test_http(rep, tmp):
             rep.check("跳转目标是内核面板（沿用请求主机名）",
                       loc == "http://10.0.0.9:9090/ui/" or loc.endswith(":9090/ui/"),
                       "http://<Host>:9090/ui/", loc)
+            c.close()
+            # Host 是回环时必须改用本机 LAN IP：fnOS 桌面窗口可能把端口隧道到
+            # 访客的 127.0.0.1（metacubexd-fnos 实测踩过），照 Host 跳会把面板
+            # 指到访客自己机器的 9090，必然连不上。
+            for loop_host, label in (("localhost:%d" % port2, "localhost"),
+                                     ("127.0.0.1:%d" % port2, "127.0.0.1"),
+                                     ("[::1]:%d" % port2, "[::1]")):
+                c = http.client.HTTPConnection("127.0.0.1", port2, timeout=15)
+                c.request("GET", "/ui/", headers={"Host": loop_host})
+                r = c.getresponse(); r.read()
+                rep.eq("回环 Host（%s）改用本机 LAN IP" % label,
+                       r.getheader("Location") or "", "http://198.51.100.7:9090/ui/")
+                c.close()
+            # 非回环 IPv6 字面量：主机名要保留方括号，且不能被端口切坏
+            # （按 `:` 切分会得到 `[` —— v1.2.3 排查时发现的既有 bug）
+            c = http.client.HTTPConnection("127.0.0.1", port2, timeout=15)
+            c.request("GET", "/ui/", headers={"Host": "[2001:db8::1]:%d" % port2})
+            r = c.getresponse(); r.read()
+            rep.eq("IPv6 Host 保留方括号并去掉端口",
+                   r.getheader("Location") or "", "http://[2001:db8::1]:9090/ui/")
+            c.close()
+            c = http.client.HTTPConnection("127.0.0.1", port2, timeout=15)
+            c.request("GET", "/ui/", headers={"Host": "proxy.example.com"})
+            r = c.getresponse(); r.read()
+            rep.eq("域名 Host（无端口）原样沿用",
+                   r.getheader("Location") or "", "http://proxy.example.com:9090/ui/")
             c.close()
         finally:
             srv2.terminate()
@@ -1370,9 +1444,44 @@ def test_cli(rep, tmp):
         api_srv.server_close()
 
 
+def test_packaging(rep, work):
+    """随包静态文件与版本号一致性（不启服务，纯读仓库文件）。"""
+    print("\n[packaging] 桌面入口与版本号一致性")
+    cfg_path = os.path.join(ROOT, "app", "ui", "config")
+    with open(cfg_path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    app = cfg.get(".url", {}).get("mihomo-core.Application") or {}
+    # 桌面图标 → :9092/ui/：内核已挂面板时状态页 302 进面板（面板即主页），
+    # 未挂载时回落状态页并给一键安装提示 —— 装机反馈定为「图标直接进面板」。
+    # 这个文件出过「图标开错页」的回归，且 CI 的 url/iframe 双变体会改写
+    # type 字段，所以只钉住 url/port/type 的合法取值。
+    rep.eq("桌面入口 url 指向 /ui/", app.get("url"), "/ui/")
+    rep.eq("桌面入口 port 是状态页 9092", app.get("port"), "9092")
+    rep.check("桌面入口 type 合法（iframe 或 url）",
+              app.get("type") in ("iframe", "url"), "iframe/url", str(app.get("type")))
+    rep.check("图标图形用 MetaCubeXD logo", str(app.get("icon")).startswith("images/panel_"),
+              "images/panel_{0}.png", str(app.get("icon")))
+    for size in (64, 128, 256):
+        rep.check("logo 图形随包存在 %d" % size,
+                  os.path.isfile(os.path.join(ROOT, "app", "ui", "images",
+                                              "panel_%d.png" % size)))
+
+    # 版本号三处一致（README 里写明「发版前需手动同步」，一直靠人记 —— 钉成断言）
+    def grab(path, pattern):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            m = re.search(pattern, f.read(), re.M)
+        return m.group(1) if m else None
+    ver_manifest = grab("manifest", r"^version\s*=\s*([0-9.]+)")
+    ver_server = grab("app/status_server.py", r'MIHOMO_APP_VERSION", "([0-9.]+)"')
+    ver_main = grab("cmd/main", r"\$\{MIHOMO_APP_VERSION:-([0-9.]+)\}")
+    rep.check("manifest 版本可读", bool(ver_manifest), "x.y.z", str(ver_manifest))
+    rep.eq("状态页默认版本与 manifest 一致", ver_server, ver_manifest)
+    rep.eq("cmd/main 默认版本与 manifest 一致", ver_main, ver_manifest)
+
+
 def main():
     ap = argparse.ArgumentParser(description="mihomo-core 离线自测")
-    ap.add_argument("--only", choices=["engine", "http", "cli"], action="append")
+    ap.add_argument("--only", choices=["engine", "http", "cli", "packaging"], action="append")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--keep", action="store_true", help="保留 .selftest 目录")
     args = ap.parse_args()
@@ -1386,7 +1495,8 @@ def main():
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK, exist_ok=True)
     rep = Reporter(verbose=args.verbose)
-    suites = {"engine": test_engine, "http": test_http, "cli": test_cli}
+    suites = {"engine": test_engine, "http": test_http, "cli": test_cli,
+              "packaging": test_packaging}
     which = args.only or list(suites)
     try:
         for name in which:

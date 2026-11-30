@@ -78,7 +78,7 @@
 - **内核热更新**（v1.1.2+）：点击「内核版本」→ 查询 GitHub 最新版 → 下载 → 解压校验 → 原子替换二进制 → 重启内核进程，无需重新发版；任一步失败都保留原内核
 - **多架构热更新**（v1.1.6+）：按本机 `platform.machine()` 选择上游资产（x86_64→amd64、aarch64→arm64、armv7l→armv7/armv6、riscv64、loongarch64 等），上游没有适配包时在下载前就明确拒绝；可用 `MIHOMO_CORE_ARCH` 手工指定
 - **内置面板与一键更新**：面板静态文件随包分发（`app/panel-dist` → 数据目录 `ui/`），点「面板版本」即检查并更新（下载上游 `compressed-dist.tgz`，安全解压后整目录原子替换，不重启内核、代理不中断）；直连失败自动走本机 7890 兜底
-- **统一入口**：底部「打开控制面板」按钮直达 `http://<当前主机>:9090/ui/`，与 API 同源，无需填地址
+- **统一入口**：桌面图标**直接打开 MetaCubeXD 面板**（`app/ui/config` 的 url 指向 `:9092/ui/`，由状态页 302 到内核 `/ui/`；面板还没挂载时回落状态页并给一键安装提示，不会白屏）。面板右下角常驻「← 状态页」浮钮返回维护页，因此**不需要独立的面板 fpk**；浏览器访问 `:9092` 仍是状态页，底部高亮文字「**MetaCubeXD**」直达面板
 
 **命令行 `mihomoctl`**（v1.1.6+，随包附带）
 - **不依赖状态页在线**：在 NAS 上直接 import 状态页同一套引擎，也可 `--remote http://<NAS>:9092` 从其他机器操作
@@ -95,10 +95,9 @@
 
 1. 从 [Releases](https://github.com/techysy/mihomo-core-fnos/releases/latest) 下载与架构对应的 fpk，在 fnOS 应用中心**手动安装**（安装时需同意许可协议）
 2. 应用中心 → Mihomo Core →「**应用设置**」，填写订阅名称（可留空）与订阅链接并保存；然后重启应用，或打开状态页点击「订阅」行立即拉取
-3. 打开桌面 **Mihomo Core** 图标进入状态页，确认「Clash API (:9090)」显示「在线」、节点数正常
-4. 点状态页底部的「**打开控制面板**」进入 MetaCubeXD 面板（`http://<NAS-IP>:9090/ui/`），或直接用浏览器访问该地址 —— 面板与 API 同源，打开即连，无需填写地址
-   （订阅配置里带 `secret` 时，面板会提示一并填写；fnOS 每个应用只能注册一个桌面图标，所以图标给状态页，面板从页面里进）
-5. 局域网设备（手机 / 电脑）把 HTTP 或 SOCKS5 代理指向 `<NAS-IP>:7890`
+3. 打开桌面 **Mihomo Core** 图标 —— 直接进 MetaCubeXD 面板（`http://<NAS-IP>:9090/ui/`，与 API 同源，打开即连，无需填写地址）；面板右下角「**← 状态页**」浮钮回到状态页，确认「Clash API (:9090)」显示「在线」、节点数正常
+   （订阅配置里带 `secret` 时，面板会提示一并填写。fnOS 每个应用只能注册一个桌面图标，v1.2.3 起这个图标给面板，状态页由面板里的浮钮进；浏览器直接访问 `http://<NAS-IP>:9092` 也能到状态页）
+4. 局域网设备（手机 / 电脑）把 HTTP 或 SOCKS5 代理指向 `<NAS-IP>:7890`
 
 > API 地址和代理地址请用 **NAS 的局域网 IP**（如 `192.168.31.101`），不要用 `127.0.0.1`（那是访问者自己的设备）。
 > v1.1.4 安装包未附带默认 `config.yaml`：不配置订阅时，内核只会生成仅含 `mixed-port: 7890` 的最小配置，9090 不会开放、局域网也无法使用代理，状态页显示「离线」。请先完成第 2 步。
@@ -347,7 +346,7 @@ python3 scripts/selftest.py --only engine -v
 | `MIHOMO_PANEL_PROXY` | `http://127.0.0.1:<代理端口>` | 面板直连失败时的兜底代理 |
 | `MIHOMO_PANEL_DIST` | 随包 `panel-dist` | 面板静态文件来源目录（打包 / 测试用） |
 | `MIHOMO_DATA_DIR` | 由脚本位置推导 | 数据目录（`cmd/main` 传 `TRIM_PKGVAR`） |
-| `MIHOMO_APP_VERSION` | `1.2.2` | 状态页显示的应用版本 |
+| `MIHOMO_APP_VERSION` | `1.2.3` | 状态页显示的应用版本 |
 | `MIHOMO_STATUS_KEY` | 空（不鉴权） | 设置后写操作需带 `X-Api-Key` |
 | `MIHOMO_SKIP_CONFIG_TEST` | 空 | 设为 `1` 跳过 `mihomo -t` 校验（仅排障逃生用） |
 | `MIHOMO_CORE_ARCH` | 按 `platform.machine()` | 手工指定内核热更新的资产架构 |
@@ -383,7 +382,7 @@ python3 scripts/selftest.py --only engine -v
 
 - [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)：内核（GPLv3），本应用用它的 `external-ui` 托管面板
 - [MetaCubeX/metacubexd](https://github.com/MetaCubeX/metacubexd)：面板前端上游（MIT），其 release 资产 `compressed-dist.tgz` 就是内置的面板
-- [metacubexd-fnos](https://github.com/techysy/metacubexd-fnos)：旧版独立面板应用（v1.2.0 起不再需要，可卸载）
+- [metacubexd-fnos](https://github.com/techysy/metacubexd-fnos)：旧版独立面板应用（v1.2.0 起不再需要，可卸载；v1.2.3 起面板内置「← 主页」浮钮，连桌面窗口的返回路径也不需要它了）
 
 ## 许可证
 

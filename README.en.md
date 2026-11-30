@@ -117,4 +117,4 @@ fnpack build
 
 - [mihomo](https://github.com/MetaCubeX/mihomo) — core (GPLv3); its `external-ui` serves the built-in panel
 - [MetaCubeXD upstream](https://github.com/MetaCubeX/metacubexd) — panel frontend (MIT); its release asset `compressed-dist.tgz` is the built-in panel
-- [metacubexd-fnos](https://github.com/techysy/metacubexd-fnos) — the old standalone panel app (not needed since v1.2.0; safe to uninstall)
+- [metacubexd-fnos](https://github.com/techysy/metacubexd-fnos) — the old standalone panel app (not needed since v1.2.0; safe to uninstall — since v1.2.3 the desktop icon opens the built-in panel directly, and the panel carries its own "← status page" button)

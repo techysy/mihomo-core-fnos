@@ -55,7 +55,7 @@ PORT = _port_env("MIHOMO_STATUS_PORT", 9092)
 PROXY_PORT = str(_port_env("MIHOMO_PROXY_PORT", 7890))
 API_PORT = str(_port_env("MIHOMO_API_PORT", 9090))
 CLASH_API = os.environ.get("MIHOMO_CLASH_API", "http://127.0.0.1:%s" % API_PORT)
-APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.2")
+APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.3")
 # 可选：设置后所有「会改状态」的接口需要 X-Api-Key 请求头或 ?key= 查询参数
 API_KEY = os.environ.get("MIHOMO_STATUS_KEY", "").strip()
 # 跳过 `mihomo -t` 配置校验（校验本身不可用时逃生用，默认不跳过）
@@ -149,7 +149,13 @@ def find_main_script():
 
 
 def get_lan_ip():
-    """获取本机局域网 IP（非 loopback），用于提示面板连接地址。"""
+    """获取本机局域网 IP（非 loopback），用于提示面板连接地址。
+
+    MIHOMO_LAN_IP 可显式指定（多网卡 NAS 想固定对外那个地址时用）。
+    """
+    forced = (os.environ.get("MIHOMO_LAN_IP") or "").strip()
+    if forced:
+        return forced
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -606,6 +612,38 @@ def _log(msg):
             f.write("[%s] %s\n" % (time.strftime("%F %T"), msg))
     except Exception:
         pass
+
+
+def _host_from_header(value):
+    """从 Host 头取主机名：去掉端口，IPv6 字面量保留方括号。
+
+    按 `:` 切分会把 `[::1]:9092` 切成 `[`（v1.2.3 排查时发现的既有 bug），
+    所以必须先处理方括号形式。
+    """
+    v = (value or "").strip()
+    if not v:
+        return ""
+    if v.startswith("["):                       # [::1]:9092 / [::1]
+        end = v.find("]")
+        if end != -1:
+            return v[:end + 1]                  # 带方括号返回，拼 URL 时可直接用
+        return v
+    if v.count(":") == 1:                       # host:port
+        return v.split(":")[0]
+    return v                                    # 裸主机名 / 裸 IPv6（无端口）
+
+
+def _is_loopback_host(host):
+    h = (host or "").strip().lower().strip("[]")
+    return h in ("localhost", "::1") or h.startswith("127.") or h.startswith("0.")
+
+
+def _url_host(host):
+    """放进 URL 的主机部分：IPv6 必须带方括号。"""
+    h = (host or "").strip()
+    if h.startswith("[") or h.count(":") == 0:
+        return h
+    return "[%s]" % h
 
 
 def _rules_block_range(lines):
@@ -1230,7 +1268,82 @@ def seed_panel_files(force=False):
             atomic_write(UI_VERSION_PATH, ver + "\n")
         except Exception:
             pass
+    ensure_panel_home_button()
     return (True, "已装入随包面板%s" % ("（v%s）" % ver if ver else ""))
+
+
+# ── 面板内「返回状态页」浮钮 ──────────────────────────────
+# 桌面图标直接进面板（app/ui/config 的 url 指 :9092/ui/，由状态页 302 到内核
+# /ui/）之后，面板自身没有回维护页（状态页）的路：fnOS 桌面窗口里跳过去就
+# 出不来，也不需要再靠独立 metacubexd-fnos fpk 做快捷方式了。
+#
+# 注入点选 config.js 而不是 index.html：上游 PWA 的 sw.js 把 index.html 放进了
+# precache（revision 就是它的 md5），改磁盘上的 index.html 缓存不会失效，
+# 浮钮会被旧缓存吞掉；config.js 不在 precache 清单里、每次进面板都同步执行，
+# 而且本就是上游设计给用户改的运行时配置文件。SPA 各页面复用同一个
+# index.html 壳，所以注入一次全站生效。
+PANEL_HOME_BEGIN = "/* mihomo-core:home-link begin */"
+PANEL_HOME_END = "/* mihomo-core:home-link end */"
+
+# 段首的分号不能省：上游 config.js 以「}」结尾且无分号，直接接
+# 「(function(){…})()」会被解析成函数调用（headless Chrome 实测
+# Uncaught TypeError），整段浮钮静默失效。
+PANEL_HOME_JS = """%s
+;(function () {
+  var HOME = 'http://' + (location.hostname || '127.0.0.1') + ':%d/';
+  function mount() {
+    if (document.getElementById('mihomo-core-home')) return;
+    var a = document.createElement('a');
+    a.id = 'mihomo-core-home';
+    a.href = HOME;
+    a.textContent = '← 状态页';
+    a.title = 'Mihomo Core 状态页（内核 / 面板更新、订阅、自定义规则）';
+    a.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:2147483647;'
+      + 'display:inline-flex;align-items:center;gap:4px;padding:6px 12px;'
+      + 'border-radius:999px;font-size:13px;line-height:1;text-decoration:none;'
+      + 'color:inherit;background:rgba(127,127,127,.28);'
+      + 'border:1px solid rgba(127,127,127,.45);backdrop-filter:blur(6px);'
+      + 'box-shadow:0 1px 4px rgba(0,0,0,.18);cursor:pointer;';
+    a.onmouseenter = function () { a.style.background = 'rgba(127,127,127,.5)'; };
+    a.onmouseleave = function () { a.style.background = 'rgba(127,127,127,.28)'; };
+    document.body.appendChild(a);
+  }
+  if (document.body) mount();
+  else document.addEventListener('DOMContentLoaded', mount);
+})();
+%s""" % (PANEL_HOME_BEGIN, PORT, PANEL_HOME_END)
+
+
+def ensure_panel_home_button():
+    """给面板的 config.js 补「返回状态页」浮钮（幂等；状态页端口变了会重写）。
+
+    返回 (changed, message)。面板文件不在（还没装）时静默跳过——
+    装配与更新流程会在文件就位后再调一次。
+    """
+    cfg = os.path.join(UI_DIR, "config.js")
+    if not os.path.isdir(UI_DIR) or not os.path.isfile(cfg):
+        return (False, "面板无 config.js，跳过状态页浮钮")
+    try:
+        with open(cfg, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except Exception as e:
+        return (False, "读取 config.js 失败: %s" % e)
+    want = PANEL_HOME_JS
+    if want in text:
+        return (False, "状态页浮钮已就位")
+    # 端口改过（MIHOMO_STATUS_PORT）时旧段里的地址已失效：切除后重写
+    stripped = text
+    if PANEL_HOME_BEGIN in stripped:
+        pat = re.compile(re.escape(PANEL_HOME_BEGIN) + r".*?" + re.escape(PANEL_HOME_END),
+                         re.S)
+        stripped = pat.sub("", stripped)
+        stripped = re.sub(r"\n{3,}", "\n\n", stripped)
+    new = stripped.rstrip("\n") + "\n" + want + "\n"
+    try:
+        atomic_write(cfg, new)
+    except Exception as e:
+        return (False, "写入 config.js 失败: %s" % e)
+    return (True, "已注入面板状态页浮钮")
 
 
 def panel_download_url():
@@ -1582,6 +1695,7 @@ def do_update_panel(task=None):
     cleanup_tmp(tmp_tgz)
 
     step(4, "挂载 /ui 并回读版本…")
+    ensure_panel_home_button()
     changed, cfg_ok, cfg_msg = ensure_external_ui()
     note = ""
     if not cfg_ok:
@@ -1856,9 +1970,9 @@ PAGE = """<!doctype html>
     <div class="row"><span class="k">混合代理端口</span><span class="v">@@PROXY_PORT@@</span></div>
   </div>
   <div class="card meta-tip" style="text-align:center;color:#888;font-size:13px;line-height:1.8">
-    <span class="meta-full">MetaCubeXD 面板已内置，<a href="javascript:void(0)" onclick="openPanel(event)" title="新窗口打开面板" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">打开控制面板</a>（与 API 同源，打开即连，无需填地址）<br>
+    <span class="meta-full">面板已内置，<a href="javascript:void(0)" onclick="openPanel(event)" title="新窗口打开 MetaCubeXD 面板" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">MetaCubeXD</a>（与 API 同源，打开即连，无需填地址）<br>
     点上方橙色「面板版本」可检查并更新面板</span>
-    <span class="meta-short"><a href="javascript:void(0)" onclick="openPanel(event)" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">打开控制面板</a>（内置，打开即连）<br>
+    <span class="meta-short"><a href="javascript:void(0)" onclick="openPanel(event)" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">MetaCubeXD</a>（内置，打开即连）<br>
     点「面板版本」可检查更新</span>
   </div>
 </div>
@@ -2492,10 +2606,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, render_page(), "text/html; charset=utf-8")
 
     def _redirect_to_panel(self):
-        """跳到内核上的面板，主机名沿用请求里的（localhost / 域名 / IP 都不会跳错）。"""
-        host = (self.headers.get("Host") or "").split(":")[0] or LAN_IP
+        """跳到内核上的面板，主机名沿用请求里的（localhost / 域名 / IP 都不会跳错）。
+
+        例外：Host 是回环地址时改用本机 LAN IP —— fnOS 桌面窗口可能把应用端口
+        隧道到访客的 127.0.0.1（metacubexd-fnos 实测踩过），照 Host 跳会把面板
+        指到访客自己机器的 9090 上，必然连不上。
+        """
+        host = _host_from_header(self.headers.get("Host"))
+        if _is_loopback_host(host):
+            host = LAN_IP
         self.send_response(302)
-        self.send_header("Location", "http://%s:%s%s" % (host, API_PORT, PANEL_PATH))
+        self.send_header("Location", "http://%s:%s%s" % (_url_host(host), API_PORT, PANEL_PATH))
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -2617,6 +2738,13 @@ def bootstrap_panel():
                 notes.append(msg)
     except Exception as e:
         notes.append("装入随包面板异常: %s" % e)
+    try:
+        # 浮钮单独补一次：覆盖「面板早就装好、这次升级才带注入逻辑」的存量安装
+        changed_btn, msg_btn = ensure_panel_home_button()
+        if changed_btn:
+            notes.append(msg_btn)
+    except Exception as e:
+        notes.append("注入状态页浮钮异常: %s" % e)
     try:
         if not os.path.isfile(CONFIG_PATH):
             notes.append("config.yaml 尚不存在，external-ui 将在配置生成时写入")
