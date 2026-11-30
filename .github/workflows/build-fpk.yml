@@ -55,19 +55,52 @@ jobs:
           uname -m
           docker --version
 
-      # ── 下载 mihomo 内核二进制 (latest) ──────────────────────
-      - name: 获取 mihomo 最新版本
-        id: mihomo
+      # ── 解析上游版本（内核 / geo 数据 / 内置面板）─────────────
+      # 一次请求拿全三个 tag：带 GITHUB_TOKEN 避免匿名限流，API 仍失败时退回
+      # releases/latest 的 302 跳转（走 github.com，不占 API 配额）。
+      # 之前每个步骤各查一次裸 API，限流时 json.load 拿不到 tag_name 直接崩在第一步。
+      - name: 解析上游版本
+        id: tags
+        env:
+          GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG=$(curl -s "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
-          [ -n "$TAG" ] || { echo "ERROR: 获取 mihomo 版本失败"; exit 1; }
-          echo "mihomo tag: $TAG"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          resolve_tag() {
+            local repo="$1" tag=""
+            local -a auth=()
+            if [ -n "${GH_API_TOKEN:-}" ]; then
+              auth=(-H "Authorization: Bearer ${GH_API_TOKEN}")
+            fi
+            tag=$(curl -fsSL --retry 3 --retry-delay 2 "${auth[@]}" \
+                    "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
+                  | python3 -c "import sys,json; print(json.load(sys.stdin).get('tag_name') or '')" 2>/dev/null || true)
+            if [ -z "${tag}" ]; then
+              # 匿名限流 / API 不可用：走 releases/latest 的 302 跳转拿 tag（不占 API 配额）
+              tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+                      "https://github.com/${repo}/releases/latest" 2>/dev/null | sed 's#.*/tag/##')
+            fi
+            if [ -z "${tag}" ]; then
+              echo "ERROR: 无法解析 ${repo} 的最新 release 版本" >&2
+              return 1
+            fi
+            printf '%s\n' "${tag}"
+          }
+          MIHOMO_TAG=$(resolve_tag MetaCubeX/mihomo)
+          RULES_TAG=$(resolve_tag MetaCubeX/meta-rules-dat)
+          PANEL_TAG=$(resolve_tag MetaCubeX/metacubexd)
+          echo "mihomo=${MIHOMO_TAG}"
+          echo "meta-rules-dat=${RULES_TAG}"
+          echo "metacubexd=${PANEL_TAG}"
+          {
+            echo "mihomo=${MIHOMO_TAG}"
+            echo "rules=${RULES_TAG}"
+            echo "panel=${PANEL_TAG}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: 下载 mihomo 内核 (${{ matrix.arch }})
         run: |
           set -euo pipefail
-          TAG="${{ steps.mihomo.outputs.tag }}"
+          TAG="${{ steps.tags.outputs.mihomo }}"
           if [ "${{ matrix.arch }}" = "arm" ]; then
             ASSET="mihomo-linux-arm64-${TAG}.gz"
           else
@@ -86,8 +119,7 @@ jobs:
       - name: 下载 geoip / geosite 数据
         run: |
           set -euo pipefail
-          TAG=$(curl -s "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/latest" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
-          [ -n "$TAG" ] || { echo "ERROR: 获取 meta-rules-dat 版本失败"; exit 1; }
+          TAG="${{ steps.tags.outputs.rules }}"
           BASE="https://github.com/MetaCubeX/meta-rules-dat/releases/download/${TAG}"
           echo "meta-rules-dat tag: $TAG"
           curl -fL --retry 3 -o app/geoip.metadb "${BASE}/geoip.metadb" || { echo "geoip.metadb 下载失败"; exit 1; }
@@ -98,8 +130,8 @@ jobs:
       - name: 下载 MetaCubeXD 面板
         run: |
           set -euo pipefail
-          TAG=$(curl -s "https://api.github.com/repos/MetaCubeX/metacubexd/releases/latest" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
-          [ -n "$TAG" ] || { echo "ERROR: 获取面板版本失败"; exit 1; }
+          TAG="${{ steps.tags.outputs.panel }}"
+          [ -n "$TAG" ] || { echo "ERROR: 面板版本为空"; exit 1; }
           echo "metacubexd tag: $TAG"
           curl -fL --retry 3 -o panel.tgz \
             "https://github.com/MetaCubeX/metacubexd/releases/download/${TAG}/compressed-dist.tgz"
