@@ -6,11 +6,11 @@
 [![fnOS](https://img.shields.io/badge/fnOS-1.1.31xx+-orange.svg)](https://developer.fnnas.com/docs/guide)
 [![Arch: x86_64](https://img.shields.io/badge/Arch-x86__64-lightgrey.svg)]()
 
-An fnOS app: **standalone mihomo proxy core** (auto-start) controlled via the **MetaCubeXD** panel.
+An fnOS app: **standalone mihomo proxy core** (auto-start) with the **MetaCubeXD** panel **built in**.
 
 - Mixed proxy port: `7890`
-- Clash API (control): `9090`
-- Built-in status page (desktop entry): `9092`
+- Clash API + built-in panel: `9090` (panel at `/ui/`)
+- Status page (maintenance entry): `9092`
 
 ---
 
@@ -18,21 +18,21 @@ An fnOS app: **standalone mihomo proxy core** (auto-start) controlled via the **
 
 - ✅ Standalone mihomo core, auto-starts with fnOS
 - ✅ Service + built-in status page (core online / version / proxies / rules)
-- ✅ Works with MetaCubeXD panel (or any Clash client) for node management
+- ✅ **MetaCubeXD panel built in**: served by the core itself via `external-ui` at `http://<NAS-IP>:9090/ui/` — same origin as the API, opens already connected, no separate panel app to install (any other Clash client still works)
 - ✅ Subscription config: fill URL in App Center app settings; auto-pull with hot-reload, forces `allow-lan: true`
 - ✅ **Core hot update**: click the core version on the status page to upgrade to the latest GitHub release — no repackaging needed (v1.1.2+)
+- ✅ **Panel update**: click the panel version to install/update it from the upstream `compressed-dist.tgz` (safe extraction, atomic directory swap, no core restart)
 - ✅ Preseeded geoip data (avoids public-network download failure on first start)
 - ✅ Respects mihomo's GPLv3 license
 
 ## Architecture
 
 ```
-┌─────────────┐      ┌───────────────────────┐
-│ MetaCubeXD  │────▶ │  mihomo-core (this)   │
-│ panel :9091 │ 9090 │   mihomo core         │
-└─────────────┘      │   mixed 7890 (proxy)  │
-                     │   status 9092 (desktop)│
-                     └───────────────────────┘
+┌──────────────────────── mihomo-core (this app) ────────────────────────┐
+│  mihomo core                                                           │
+│   mixed 7890 (proxy)   9090 (Clash API + built-in MetaCubeXD at /ui/)  │
+│   status page 9092 (maintenance: updates, subscription, rules)         │
+└────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Ports
@@ -40,19 +40,19 @@ An fnOS app: **standalone mihomo proxy core** (auto-start) controlled via the **
 | Port | Purpose |
 |------|---------|
 | `7890` | Mixed proxy (HTTP/SOCKS5 system proxy) |
-| `9090` | Clash API (controlled by MetaCubeXD) |
-| `9092` | Built-in status page (desktop entry) |
+| `9090` | Clash API **and** the built-in MetaCubeXD panel at `/ui/` |
+| `9092` | Status page (maintenance: updates / subscription / rules) |
 
 ## Install
 
 1. Download `mihomo-core-x.x.x.fpk` from [Releases](https://github.com/techysy/mihomo-core-fnos/releases)
 2. Install it manually in fnOS App Center (license agreement shown)
-3. Open **Mihomo Core** on the desktop to view core status
-4. Open **MetaCubeXD** panel, set API address:
+3. Open **Mihomo 面板** (the MetaCubeXD icon) on the desktop — the panel is served by the core itself, so it connects with no API address to fill in:
    ```
-   http://<NAS-IP>:9090
+   http://<NAS-IP>:9090/ui/
    ```
-5. Add your nodes/subscription — mihomo-core loads them automatically
+   (fnOS registers only one desktop icon per app, so it points at the panel; the status page lives at `http://<NAS-IP>:9092`)
+4. Add your nodes/subscription — mihomo-core loads them automatically
 
 > ⚠️ Use the **NAS LAN IP** (e.g. `192.168.31.101:9090`), not `127.0.0.1` (that's the user's own device).
 
@@ -118,6 +118,6 @@ fnpack build
 
 ## Related
 
-- [metacubexd-fnos](https://github.com/techysy/metacubexd-fnos) — MetaCubeXD panel (fnOS, MIT) — use this panel to control this core
-- [mihomo](https://github.com/MetaCubeX/mihomo) — core (GPLv3)
-- [MetaCubeXD upstream](https://github.com/MetaCubeX/metacubexd) — panel frontend (MIT)
+- [mihomo](https://github.com/MetaCubeX/mihomo) — core (GPLv3); its `external-ui` serves the built-in panel
+- [MetaCubeXD upstream](https://github.com/MetaCubeX/metacubexd) — panel frontend (MIT); its release asset `compressed-dist.tgz` is the built-in panel
+- [metacubexd-fnos](https://github.com/techysy/metacubexd-fnos) — the old standalone panel app (not needed since v1.2.0; safe to uninstall)

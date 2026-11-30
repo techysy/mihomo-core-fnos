@@ -8,7 +8,8 @@
 
 覆盖：
   engine   订阅改写与校验闸门、原子写盘、失败回滚、规则注入幂等、规则规范化、
-           内核热更新（假 GitHub + 假内核）、下载损坏保留原内核、任务互斥与脏状态回收
+           内核热更新（假 GitHub + 假内核）、下载损坏保留原内核、任务互斥与脏状态回收、
+           内置面板（external-ui 注入、下载/解压/替换、越界包拒绝、版本回读）
   http     状态页无原生弹窗、接口状态码约定、鉴权、请求体健壮性、keep-alive、进度接口
   cli      本地模式与远程模式、退出码、--json、破坏性操作需 --yes
 
@@ -23,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
@@ -35,6 +37,9 @@ WORK = os.path.join(ROOT, ".selftest")
 FAKE_TAG = "v9.9.9"
 FAKE_NEW_VER = "9.9.9"
 FAKE_OLD_VER = "1.0.0"
+FAKE_PANEL_TAG = "v2099.1.1"
+FAKE_PANEL_VER = "2099.1.1"
+FAKE_PANEL_OLD = "2099.1.0"
 
 SUB_OK = (b"mixed-port: 7893\nallow-lan: false\nport: 7894\n"
           b"proxies:\n  - name: n1\n    type: ss\n    server: 1.2.3.4\n    port: 8388\n"
@@ -59,13 +64,57 @@ def free_port():
     return p
 
 
+def build_panel_tgz(path, version=FAKE_PANEL_VER, evil=False, extra_dir=False):
+    """造一个和上游 compressed-dist.tgz 同结构的面板包（成员带 ./ 前缀）。
+
+    evil=True 时塞入越界路径（../escape），用于验证 zip-slip 防护；
+    extra_dir=True 时全部文件放在单个顶层目录 dist/ 下（另一种上游布局）。
+    """
+    work = path + ".src"
+    shutil.rmtree(work, ignore_errors=True)
+    payload = os.path.join(work, "dist") if extra_dir else work
+    os.makedirs(os.path.join(payload, "_nuxt"), exist_ok=True)
+    with open(os.path.join(payload, "index.html"), "w", encoding="utf-8") as f:
+        f.write("<!doctype html><html><head><title>MetaCubeXD %s</title></head>"
+                "<body>panel</body></html>\n" % version)
+    with open(os.path.join(payload, "_nuxt", "entry.js"), "w", encoding="utf-8") as f:
+        f.write("console.log('panel %s')\n" % version)
+    if evil:
+        with open(os.path.join(work, "escape.txt"), "w", encoding="utf-8") as f:
+            f.write("should never be written\n")
+    with tarfile.open(path, "w:gz") as tar:
+        if evil:
+            tar.add(os.path.join(work, "escape.txt"), arcname="../escape.txt")
+        # 上游 compressed-dist.tgz 由 GNU tar 打出，成员名带 ./ 前缀，并且
+        # 含「归档根自身」这一条目录项（"./"）—— 越界判定必须放过它，
+        # 否则真实包一个文件都装不上（v1.2.0 实测踩到）
+        ti = tarfile.TarInfo("./")
+        ti.type = tarfile.DIRTYPE
+        tar.addfile(ti)
+        for base, dirs, files in os.walk(payload):
+            rel_dir = os.path.relpath(base, work).replace(os.sep, "/")
+            if rel_dir != ".":
+                ti = tarfile.TarInfo("./" + rel_dir + "/")
+                ti.type = tarfile.DIRTYPE
+                tar.addfile(ti)
+            for name in sorted(files):
+                full = os.path.join(base, name)
+                rel = os.path.relpath(full, work).replace(os.sep, "/")
+                tar.add(full, arcname="./" + rel)
+    shutil.rmtree(work, ignore_errors=True)
+    return path
+
+
 class FakeServer(object):
     """假 GitHub + 假面板 + 假订阅源（一个端口全包）。"""
 
-    def __init__(self, gz_path):
+    def __init__(self, gz_path, panel_tgz=None, panel_tag=FAKE_PANEL_TAG):
         import http.server
         self.port = free_port()
         self.gz = gz_path
+        self.panel = panel_tgz
+        self.panel_tag = panel_tag
+        self.panel_asset_name = "compressed-dist.tgz"
         self.mode = "ok"
         outer = self
 
@@ -90,13 +139,24 @@ class FakeServer(object):
                     return self._send(SUB_EMPTY, "text/plain")
                 if self.path.startswith("/huge"):
                     return self._send(SUB_HUGE, "text/plain")
-                if self.path == "/__version":
-                    return self._send(json.dumps({"version": "1.2.3-panel"}).encode())
                 if outer.mode == "ratelimit":
                     return self._send(None, code=403)
                 if outer.mode == "notjson":
                     return self._send(b"<html>nope</html>", "text/html")
-                if self.path.endswith("/latest"):
+                if self.path.endswith("/latest") and "/repos/" in self.path:
+                    if "metacubexd" in self.path:
+                        if outer.panel is None:
+                            return self._send(None, code=404)
+                        try:
+                            size = os.path.getsize(outer.panel)
+                        except OSError:
+                            size = 0
+                        return self._send(json.dumps({
+                            "tag_name": outer.panel_tag, "name": outer.panel_tag,
+                            "assets": [{"name": outer.panel_asset_name,
+                                       "browser_download_url":
+                                           "http://127.0.0.1:%d/panel-dl" % outer.port,
+                                       "size": size}]}).encode())
                     try:
                         size = os.path.getsize(outer.gz)
                     except OSError:
@@ -106,6 +166,11 @@ class FakeServer(object):
                         "assets": [{"name": "mihomo-linux-%s-%s.gz" % (outer.arch(), FAKE_TAG),
                                    "browser_download_url": "http://127.0.0.1:%d/dl.gz" % outer.port,
                                    "size": size}]}).encode())
+                if self.path == "/panel-dl":
+                    if outer.panel is None or not os.path.isfile(outer.panel):
+                        return self._send(None, code=404)
+                    return self._send(open(outer.panel, "rb").read(),
+                                      "application/octet-stream")
                 if self.path == "/dl.gz":
                     raw = open(outer.gz, "rb").read()
                     if outer.mode == "truncated":
@@ -126,7 +191,7 @@ class FakeServer(object):
             def log_message(self, *a):
                 pass
 
-        self.httpd = http.server.HTTPServer(("127.0.0.1", self.port), Handler)
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     @staticmethod
@@ -143,7 +208,8 @@ class FakeServer(object):
         # 确认真的在应答，否则后面全是「连接被拒」的假失败
         for _ in range(30):
             try:
-                with urllib.request.urlopen("http://127.0.0.1:%d/__version" % self.port,
+                # /sub 与 mode 无关，始终返回订阅内容：用它确认真的在应答
+                with urllib.request.urlopen("http://127.0.0.1:%d/sub" % self.port,
                                             timeout=2) as r:
                     r.read()
                 return self
@@ -220,17 +286,25 @@ def load_engine(data_dir, core_bin, gh_port, clash_port):
     S.CUSTOM_RULES_PATH = os.path.join(data_dir, "custom-rules.txt")
     S.SUBSCRIPTION_PATH = os.path.join(data_dir, "subscription_url")
     S.LOG_PATH = os.path.join(data_dir, "mihomo.log")
+    S.UI_DIR = os.path.join(data_dir, "ui")
+    S.UI_VERSION_PATH = os.path.join(data_dir, "ui.version")
     S.CORE_BIN = core_bin
     S.APP_DIR = os.path.dirname(core_bin)
     S.find_core_binary = lambda: core_bin
     S.find_main_script = lambda: None            # 避免真的去 restart
     S.CLASH_API = "http://127.0.0.1:%d" % clash_port
-    S.PANEL_API = "http://127.0.0.1:%d" % gh_port
     S.GH_API = "http://127.0.0.1:%d" % gh_port
     S.GH_BASE = "http://127.0.0.1:%d" % gh_port
     S.SKIP_CONFIG_TEST = False
     S._RELEASE_CACHE.update(ts=0.0, rel=None)
+    S._PANEL_RELEASE_CACHE.update(ts=0.0, rel=None)
+    S._PANEL_SERVED_CACHE.update(ts=0.0, val=False)
     return S
+
+
+def reset_panel_cache(S):
+    S._PANEL_RELEASE_CACHE.update(ts=0.0, rel=None)
+    S._PANEL_SERVED_CACHE.update(ts=0.0, val=False)
 
 
 # ── 假内核的 subprocess 替身（Windows 无法直接执行无后缀脚本）──
@@ -277,6 +351,185 @@ def install_fake_subprocess(S):
     return shim
 
 
+def panel_tests(rep, S, gh, data):
+    """内置面板（external-ui 统一网关）：注入、下载、解压、替换、版本回读、失败保护。"""
+    ui_dir = S.UI_DIR
+    clash = FakeClash(ui_dir)
+    clash.thread.start()          # 不用 with：漏了 start 会让所有 API 调用超时
+    orig_clash = S.CLASH_API
+    orig_proxy = os.environ.get("MIHOMO_PANEL_PROXY")
+    S.CLASH_API = "http://127.0.0.1:%d" % clash.port
+    # 让 _core_alive() 为真（代理兜底分支要求内核在跑）
+    S.atomic_write(os.path.join(data, "mihomo.pid"), str(os.getpid()))
+
+    def set_panel(version, **kw):
+        """造面板包并让假 release 的 tag 与之匹配。"""
+        path = build_panel_tgz(os.path.join(data, "panel-%s.tgz" % version), version=version, **kw)
+        gh.panel, gh.panel_tag = path, "v" + version
+        reset_panel_cache(S)
+        return path
+
+    try:
+        # A) external-ui 注入：缺失时补上，已对时不动
+        S.atomic_write(S.CONFIG_PATH, "mixed-port: 7890\nproxies:\n  - name: a\n")
+        changed, new = S.external_ui_needed()
+        rep.check("缺 external-ui 时判定要改", changed is True)
+        rep.check("注入 external-ui: ui", "external-ui: ui" in new, "含 external-ui: ui", new[:200])
+        rep.check("同时写 external-ui-url", "external-ui-url:" in new and "compressed-dist.tgz" in new,
+                  "含面板下载地址", new[:220])
+        changed2, new2 = S.external_ui_needed(new)
+        rep.eq("已配置时幂等（不再改动）", (changed2, new2), (False, new))
+        # 已有 external-ui 但缺 url：只补 url，不该改动目录键
+        only_dir = "external-ui: ui\nproxies:\n  - name: a\n"
+        c3, n3 = S.external_ui_needed(only_dir)
+        rep.check("只缺 url 时补 url", c3 is True and n3.count("external-ui:") == 1,
+                  "external-ui 只有一行", n3[:200])
+
+        # B) 未安装时的检查
+        set_panel(FAKE_PANEL_VER)
+        chk = S.do_panel_check()
+        rep.check("panel_check 报告未安装",
+                  chk.get("ok") and not chk.get("installed") and chk.get("latest") == FAKE_PANEL_VER,
+                  "latest=%s installed=false" % FAKE_PANEL_VER, str(chk)[:200])
+
+        # C) 首次安装：下载 → 解压 → 替换 → 注入 → 重启内核挂载 /ui
+        r = S.do_update_panel()
+        rep.check("面板安装成功", r.get("ok") is True, "ok=true", json.dumps(r, ensure_ascii=False)[:220])
+        rep.check("index.html 已落盘", os.path.isfile(os.path.join(ui_dir, "index.html")))
+        rep.check("子目录一并解出", os.path.isfile(os.path.join(ui_dir, "_nuxt", "entry.js")))
+        rep.eq("版本标记写入 ui.version", S.panel_version(), FAKE_PANEL_VER)
+        rep.eq("版本标记不在 ui 目录内", os.path.isfile(os.path.join(ui_dir, ".version")), False)
+        cfg = open(S.CONFIG_PATH, encoding="utf-8").read()
+        rep.check("配置已写入 external-ui", "external-ui: ui" in cfg, "含 external-ui: ui", cfg[:200])
+        rep.eq("内核被重启一次以挂载 /ui", clash.restart_calls, 1)
+        rep.check("安装后 /ui 已挂载", S.panel_served(force=True) is True)
+        rep.check("结果报告 served", r.get("served") is True, "served=true", str(r)[:160])
+        junk = [x for x in os.listdir(data)
+                if x.startswith("panel.new") or x.endswith(".part") or x.endswith(".old")]
+        rep.eq("无面板临时/备份残留", junk, [])
+
+        # D) 已是最新：不再下载、不再重启
+        reset_panel_cache(S)
+        r = S.do_update_panel()
+        rep.check("已最新时不重复安装", r.get("ok") and r.get("uptodate") is True,
+                  "uptodate=true", str(r)[:200])
+        rep.eq("已最新时不重启内核", clash.restart_calls, 1)
+
+        # E) 更新：上游换包后重新下载并替换，且不重启（/ui 已挂载）
+        set_panel("2099.2.0")
+        r = S.do_update_panel()
+        rep.check("面板更新成功", r.get("ok") is True, "ok=true", str(r)[:200])
+        rep.eq("版本已推进", S.panel_version(), "2099.2.0")
+        body = open(os.path.join(ui_dir, "index.html"), encoding="utf-8").read()
+        rep.check("文件内容已替换", "2099.2.0" in body, "含新版本号", body[:120])
+        rep.eq("更新不重启内核（/ui 已挂载）", clash.restart_calls, 1)
+
+        # F) 越界压缩包被拒，原面板保持不变
+        keep = open(os.path.join(ui_dir, "index.html"), encoding="utf-8").read()
+        evil = build_panel_tgz(os.path.join(data, "evil.tgz"), evil=True)
+        gh.panel, gh.panel_tag = evil, "v9999.0.0"
+        reset_panel_cache(S)
+        r = S.do_update_panel()
+        rep.check("越界路径的包被拒", not r.get("ok") and ("越界" in (r.get("message") or "")
+                  or "解压" in (r.get("message") or "")), "拒绝并说明原因", str(r)[:200])
+        rep.eq("原面板未被破坏", open(os.path.join(ui_dir, "index.html"), encoding="utf-8").read(), keep)
+        rep.eq("逃逸文件没被写出", os.path.isfile(os.path.join(data, "escape.txt")), False)
+        rep.eq("失败后不重启内核", clash.restart_calls, 1)
+
+        # G) 单一顶层目录的上游布局（dist/）也能剥对
+        set_panel("2099.3.0", extra_dir=True)
+        r = S.do_update_panel()
+        rep.check("单顶层目录包安装成功", r.get("ok") is True, "ok=true", str(r)[:200])
+        rep.check("index.html 落在 ui 根下", os.path.isfile(os.path.join(ui_dir, "index.html")))
+        rep.check("没有多余的 dist 层", not os.path.isdir(os.path.join(ui_dir, "dist")),
+                  "无 ui/dist", str(os.listdir(ui_dir))[:160])
+        rep.eq("顶层目录包版本回读", S.panel_version(), "2099.3.0")
+
+        # H) 上游没有面板资产：报错且面板保持不变
+        gh.panel, gh.panel_tag = None, FAKE_PANEL_TAG
+        reset_panel_cache(S)
+        r = S.do_update_panel()
+        rep.check("release 无面板资产时报错", not r.get("ok"), "ok=false", str(r)[:200])
+        rep.eq("失败后面板版本不变", S.panel_version(), "2099.3.0")
+
+        # I) 直连失败 → 走本机代理兜底
+        payload = build_panel_tgz(os.path.join(data, "via-proxy.tgz"), version="2099.4.0")
+        pport, psrv = start_fake_proxy(payload)
+        orig_base = S.GH_BASE
+        try:
+            gh.panel, gh.panel_tag = payload, "v2099.4.0"
+            reset_panel_cache(S)
+            # 下载地址换成不可直连的外部域名（.invalid 不解析，也不在 no_proxy 里）：
+            # release 查询仍走假服务，只有下载这一步直连失败、由代理兜底拿到包。
+            # 用 127.0.0.1:1 会被 urllib 按「本地地址不走代理」静默绕过，测不到这条路。
+            S.GH_BASE = "http://mihomo-selftest.invalid:1"
+            os.environ["MIHOMO_PANEL_PROXY"] = "http://127.0.0.1:%d" % pport
+            r = S.do_update_panel()
+            rep.check("直连失败后经代理装上", r.get("ok") is True, "ok=true", str(r)[:220])
+            rep.check("消息说明走代理", "代理" in (r.get("message") or ""), "含「代理」",
+                      r.get("message", "")[:160])
+            rep.eq("代理下载的版本正确", S.panel_version(), "2099.4.0")
+        finally:
+            S.GH_BASE = orig_base
+            os.environ.pop("MIHOMO_PANEL_PROXY", None)
+            if orig_proxy:
+                os.environ["MIHOMO_PANEL_PROXY"] = orig_proxy
+            psrv.shutdown()
+            psrv.server_close()
+
+        # J) 体积上限
+        old_max = S.MAX_PANEL_BYTES
+        S.MAX_PANEL_BYTES = 200
+        try:
+            set_panel("2099.5.0")
+            r = S.do_update_panel()
+            rep.check("超上限的包被拦下", not r.get("ok") and "上限" in (r.get("message") or ""),
+                      "含「上限」", str(r)[:200])
+            rep.eq("超上限后面板版本不变", S.panel_version(), "2099.4.0")
+        finally:
+            S.MAX_PANEL_BYTES = old_max
+
+        # K) 随包面板：安装即用，不必联网
+        seed = os.path.join(S.APP_DIR, "panel-dist")
+        os.makedirs(seed, exist_ok=True)
+        with open(os.path.join(seed, "index.html"), "w", encoding="utf-8") as f:
+            f.write("<!doctype html><title>seeded</title>")
+        with open(os.path.join(seed, ".panel-version"), "w", encoding="utf-8") as f:
+            f.write("2099.9.9\n")
+        shutil.rmtree(ui_dir, ignore_errors=True)
+        if os.path.isfile(S.UI_VERSION_PATH):
+            os.remove(S.UI_VERSION_PATH)
+        copied, msg = S.seed_panel_files()
+        rep.check("随包面板已装入", copied is True, "copied=true", msg)
+        rep.eq("随包版本写入标记", S.panel_version(), "2099.9.9")
+        rep.check("装入后面板判定为已安装", S.panel_installed() is True)
+        shutil.rmtree(seed, ignore_errors=True)
+
+        # L) 订阅刷新必须保留 external-ui（否则面板随更新丢失）
+        sub_out = S.transform_subscription("mixed-port: 1\nproxies:\n  - name: z\n")
+        rep.check("订阅改写会带上 external-ui", "external-ui: ui" in sub_out,
+                  "含 external-ui: ui", sub_out[:200])
+
+        # M) status_payload 暴露面板三态
+        d = S.status_payload()
+        rep.check("status 含面板三态",
+                  all(k in d for k in ("panel_version", "panel_installed", "panel_served", "panel_path")),
+                  "含 4 个字段", str(sorted(d))[:200])
+        rep.eq("panel_path 为 /ui/", d.get("panel_path"), "/ui/")
+    finally:
+        S.CLASH_API = orig_clash
+        reset_panel_cache(S)
+        try:
+            clash.httpd.shutdown()
+            clash.httpd.server_close()
+        except Exception:
+            pass
+        try:
+            os.remove(os.path.join(data, "mihomo.pid"))
+        except OSError:
+            pass
+
+
 def start_unreachable_api():
     """占住一个端口但不说 mihomo 协议：验证「端口在响 ≠ 内核在线」。"""
     import http.server
@@ -301,10 +554,113 @@ def start_unreachable_api():
         def log_message(self, *a):
             pass
 
-    srv = http.server.HTTPServer(("127.0.0.1", port), H)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     holder["srv"] = srv
     return port, srv
+
+
+class FakeClash(object):
+    """假 mihomo 状态 API：/version、/configs、POST /restart、/ui/。
+
+    /ui/ 只在 mounted 为真时返回页面 —— 模拟内核的 external-ui 路由只在启动时注册、
+    PUT /configs 热重载不会补上（这是本方案最关键的一条真实行为）。
+    """
+
+    def __init__(self, ui_dir, version="1.19.34"):
+        import http.server
+        self.port = free_port()
+        self.ui_dir = ui_dir
+        self.version = version
+        self.mounted = False
+        self.restart_calls = 0
+        self.reload_calls = 0
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def _send(self, body, ctype="application/json", code=200):
+                self.send_response(code)
+                if body is not None:
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body is not None:
+                    self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path.startswith("/version"):
+                    return self._send(json.dumps({"version": "v" + outer.version}).encode())
+                if self.path.startswith("/configs"):
+                    return self._send(json.dumps({"mode": "rule"}).encode())
+                if self.path.startswith("/proxies"):
+                    return self._send(json.dumps({"proxies": {"n1": {}}}).encode())
+                if self.path.startswith("/rules"):
+                    return self._send(json.dumps({"rules": [{}, {}]}).encode())
+                if self.path.startswith("/providers/proxies"):
+                    return self._send(json.dumps({"providers": {}}).encode())
+                if self.path.startswith("/ui"):
+                    idx = os.path.join(outer.ui_dir, "index.html")
+                    if not outer.mounted or not os.path.isfile(idx):
+                        return self._send(b"404 page not found", "text/plain", 404)
+                    return self._send(open(idx, "rb").read(), "text/html")
+                return self._send(None, code=404)
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+                if self.path.startswith("/restart"):
+                    outer.restart_calls += 1
+                    outer.mounted = True      # 重启后 external-ui 生效
+                    return self._send(json.dumps({"status": "ok"}).encode())
+                return self._send(None, code=404)
+
+            def do_PUT(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+                outer.reload_calls += 1
+                return self._send(None, code=204)
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), H)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *a):
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        except Exception:
+            pass
+
+
+def start_fake_proxy(payload_path):
+    """假 HTTP 代理：任何经它转发的请求都返回 payload_path 的内容。
+
+    用来验证「直连失败 → 走本机代理兜底」这条下载路径。
+    """
+    import http.server
+
+    port = free_port()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            raw = open(payload_path, "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return port, srv
+
 
 
 # ══════════════════════════════════════════════════════════
@@ -510,10 +866,8 @@ def test_engine(rep, tmp):
                       "含「上限」", r.get("message", ""))
             S.MAX_SUB_BYTES = old
 
-            # 13) 面板更新
-            r = S.do_update_panel()
-            rep.check("面板更新成功", r.get("ok") is True, "ok=true", str(r)[:160])
-            rep.eq("面板版本回读", S.panel_version(), "1.2.3-panel")
+            # 13) 内置面板：external-ui 注入 + 下载/解压/替换 + 版本回读
+            panel_tests(rep, S, gh, data)
 
             # 14) 任务互斥 + 脏状态回收
             t = S.TASKS["panel"]
@@ -607,6 +961,26 @@ def test_http(rep, tmp):
         rep.check("任务进行中禁止关闭", "dismissible: false" in page)
         rep.check("Esc / 回车键盘支持", "Escape" in page and "Enter" in page)
 
+        # 面板统一网关：入口是打开 /ui，不再引导安装独立面板应用
+        rep.check("页面有打开控制面板按钮", "openPanel()" in page and "打开控制面板" in page)
+        rep.check("面板地址指向内核 /ui", "/ui/" in page, "含 /ui/", "")
+        rep.check("面板 URL 用当前主机名", "location.hostname" in page,
+                  "用 location.hostname 拼面板地址", "")
+        rep.eq("页面不再引用独立面板应用",
+               re.findall(r"metacubexd-fnos|9091", page), [])
+        rep.check("页面不再要求手填 API 地址", "填 API 地址" not in page and "copyApi" not in page)
+        code, d = req("/api/status")
+        rep.check("status 暴露面板三态",
+                  all(k in d for k in ("panel_version", "panel_installed", "panel_served")),
+                  "含 3 个字段", str(sorted(d))[:200])
+        rep.eq("panel_path 为 /ui/", d.get("panel_path"), "/ui/")
+        code, d = req("/api/panel_check")
+        rep.check("panel_check 可访问", code == 200 and "latest" in d, "200 + latest", str(d)[:160])
+        code, d = req("/api/panel_version")
+        rep.check("panel_version 未安装时说明清楚",
+                  code == 200 and d.get("ok") is False and "未安装" in (d.get("message") or ""),
+                  "ok=false + 未安装", str(d)[:160])
+
         # 鉴权
         rep.eq("无密钥的写操作 401", req("/api/update_subscription", "POST")[0], 401)
         rep.eq("错密钥 401", req("/api/update_subscription", "POST", key_hdr="nope")[0], 401)
@@ -632,6 +1006,58 @@ def test_http(rep, tmp):
         code, d = req("/api/update_subscription", key_hdr=key)
         rep.check("旧 GET 仍可用", code == 200, "200", str(code))
         rep.check("GET 带 deprecated 提示", "deprecated" in d, "含 deprecated", str(d)[:120])
+
+        # 桌面图标入口 :9092/ui/ —— 内核已挂载时 302 到面板，未挂载时回状态页并提示
+        code, d = req("/ui/")
+        raw = d.get("__raw__", "") if isinstance(d, dict) else ""
+        rep.check("/ui/ 未挂载时回落到状态页并给提示",
+                  code == 200 and "panel_not_ready" not in raw and "面板还没挂载" in raw,
+                  "200 + 含「面板还没挂载」", str(raw)[:120])
+        rep.check("提示里给出修复路径", "面板版本" in raw, "含「面板版本」", str(raw)[:120])
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        c.request("GET", "/ui")          # 不带斜杠也要能进
+        r = c.getresponse(); r.read()
+        rep.eq("/ui（无斜杠）同样返回页面", r.status, 200)
+        c.close()
+
+        # 内核已挂载面板时，/ui/ 必须 302 到 9090/ui/（桌面图标的主路径）
+        served_ui = os.path.join(data, "ui-served")
+        os.makedirs(served_ui, exist_ok=True)
+        with open(os.path.join(served_ui, "index.html"), "w", encoding="utf-8") as f:
+            f.write("<!doctype html><title>panel</title>")
+        served_clash = FakeClash(served_ui)
+        served_clash.thread.start()
+        served_clash.mounted = True
+        port2 = free_port()
+        env2 = dict(env, MIHOMO_STATUS_PORT=str(port2),
+                    MIHOMO_CLASH_API="http://127.0.0.1:%d" % served_clash.port)
+        srv2 = subprocess.Popen([sys.executable, "-I", os.path.join(APP, "status_server.py")],
+                                env=env2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(40):
+                try:
+                    urllib.request.urlopen("http://127.0.0.1:%d/api/health" % port2,
+                                           timeout=2).read()
+                    break
+                except Exception:
+                    time.sleep(0.3)
+            c = http.client.HTTPConnection("127.0.0.1", port2, timeout=15)
+            c.request("GET", "/ui/", headers={"Host": "10.0.0.9:%d" % port2})
+            r = c.getresponse(); r.read()
+            loc = r.getheader("Location") or ""
+            rep.eq("已挂载时 /ui/ 返回 302", r.status, 302)
+            rep.check("跳转目标是内核面板（沿用请求主机名）",
+                      loc == "http://10.0.0.9:9090/ui/" or loc.endswith(":9090/ui/"),
+                      "http://<Host>:9090/ui/", loc)
+            c.close()
+        finally:
+            srv2.terminate()
+            try:
+                srv2.wait(timeout=8)
+            except Exception:
+                srv2.kill()
+            served_clash.httpd.shutdown()
+            served_clash.httpd.server_close()
 
         # keep-alive：请求体必须读完
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
@@ -697,7 +1123,8 @@ def test_cli(rep, tmp):
     srv = subprocess.Popen([sys.executable, "-I", os.path.join(APP, "status_server.py")], env=env)
     time.sleep(1.5)
     try:
-        with FakeServer(gz) as gh:
+        panel_gz = build_panel_tgz(os.path.join(tmp, "panel-cli.tgz"))
+        with FakeServer(gz, panel_gz) as gh:
             # 本地模式：把引擎指向假 GitHub / 假内核
             local = ["--data-dir", data]
 
@@ -705,7 +1132,7 @@ def test_cli(rep, tmp):
                 """本地模式跑不动假内核（Windows），改用带假地址的环境变量。"""
                 e = dict(MIHOMO_GITHUB_API="http://127.0.0.1:%d" % gh.port,
                          MIHOMO_GITHUB_BASE="http://127.0.0.1:%d" % gh.port,
-                         MIHOMO_PANEL_API="http://127.0.0.1:%d" % gh.port)
+                         MIHOMO_PANEL_DIST=os.path.join(appdir, "panel-dist"))
                 return run(local + args, e, stdin=stdin)
 
             rc, out = local_run(["version", "--json"])
@@ -758,10 +1185,51 @@ def test_cli(rep, tmp):
             rep.eq("core update 无 --yes 时退出码 4", rc, 4)
             rep.check("提示需要 --yes", "--yes" in out, "含 --yes", out[:160])
 
-            rc, out = local_run(["panel", "version"])
-            rep.check("panel version 读到版本", "1.2.3-panel" in out, "含 1.2.3-panel", out[:160])
+            # 面板：内置在数据目录 ui/，版本读 ui.version
+            os.makedirs(os.path.join(data, "ui"), exist_ok=True)
+            with open(os.path.join(data, "ui", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<!doctype html><title>panel</title>")
+            with open(os.path.join(data, "ui.version"), "w", encoding="utf-8") as f:
+                f.write("2099.1.1\n")
+            rc, out = local_run(["panel", "version", "--json"])
+            try:
+                d = json.loads(out)
+                rep.check("panel version 报告已安装与版本",
+                          d.get("installed") is True and d.get("version") == "2099.1.1",
+                          "installed=true version=2099.1.1", out[:160])
+            except Exception:
+                rep.fail("panel version --json 可解析", "合法 JSON", out[:160])
+            rc, out = local_run(["panel", "check"])
+            rep.check("panel check 显示上游版本", rc == 0 and FAKE_PANEL_VER in out,
+                      "含 %s" % FAKE_PANEL_VER, out[:200])
             rc, out = local_run(["panel", "update"])
             rep.eq("panel update 需 --yes", rc, 4)
+
+            # panel prepare：cmd/main 在内核启动前调用它装配面板
+            seed_dir = os.path.join(appdir, "panel-dist")
+            os.makedirs(os.path.join(seed_dir, "_nuxt"), exist_ok=True)
+            with open(os.path.join(seed_dir, "index.html"), "w", encoding="utf-8") as f:
+                f.write("<!doctype html><title>seed</title>")
+            with open(os.path.join(seed_dir, ".panel-version"), "w", encoding="utf-8") as f:
+                f.write("2099.7.7\n")
+            shutil.rmtree(os.path.join(data, "ui"), ignore_errors=True)
+            for junk in (os.path.join(data, "ui.version"),):
+                if os.path.isfile(junk):
+                    os.remove(junk)
+            rc, out = local_run(["panel", "prepare"])
+            rep.check("panel prepare 成功", rc == 0, "exit 0", out[:220])
+            rep.check("prepare 装入随包面板",
+                      os.path.isfile(os.path.join(data, "ui", "index.html")),
+                      "ui/index.html 存在", str(os.listdir(data))[:200])
+            rep.eq("prepare 写入版本标记",
+                   open(os.path.join(data, "ui.version"), encoding="utf-8").read().strip(), "2099.7.7")
+            cfg_text = open(os.path.join(data, "config.yaml"), encoding="utf-8").read() \
+                if os.path.isfile(os.path.join(data, "config.yaml")) else ""
+            rep.check("prepare 给配置补上 external-ui",
+                      not cfg_text or "external-ui: ui" in cfg_text,
+                      "含 external-ui: ui", cfg_text[:200])
+            rc, out = local_run(["panel", "prepare", "--json"])
+            rep.eq("prepare 幂等（重复执行仍 0）", rc, 0)
 
             rc, out = local_run(["logs", "10"])
             rep.eq("logs 正常", rc, 0)

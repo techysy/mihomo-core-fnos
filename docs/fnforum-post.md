@@ -6,11 +6,12 @@
 
 ## 📦 简介
 
-**Mihomo Core** 是飞牛 fnOS 上的一个**独立 mihomo（Clash Meta）内核代理服务**，开机自启，不占用 App Center 面板资源。配合 **MetaCubeXD** 面板即可灵活管理代理节点，把 NAS 打造成局域网代理网关。
+**Mihomo Core** 是飞牛 fnOS 上的一个**独立 mihomo（Clash Meta）内核代理服务**，开机自启，**MetaCubeXD 面板已内置** —— 一个应用就是完整的局域网代理网关，不用再装第二个面板 App。
 
-- 🖥️ 自带**状态页**（桌面图标点开即看内核运行状态）
+- 🧭 **面板内置**：由内核自带能力托管在 `9090/ui/`，与 API 同源，打开即连，无需填地址
+- 🖥️ 自带**状态页**（内核/面板热更新、订阅、自定义规则）
 - 🔄 随飞牛**开机自启**，稳定运行
-- 🧩 独立内核服务，不绑定面板，想用哪个面板都行
+- 🧩 面板只是内核的一个静态页面，用别家 Clash 客户端连 `9090` 一样行
 
 ---
 
@@ -37,7 +38,7 @@
 | 🔁 内核热更新 | 点一下就跟上游最新版，无需重新打包；失败自动保留原内核 |
 | 🛡️ 配置写不坏 | 新配置先过内核 `mihomo -t` 校验，原子写入，失败回滚 |
 | 🧰 命令行 mihomoctl | 状态 / 体检 / 订阅读写 / 更新 / 规则 / 日志，状态页挂了也能修 |
-| 🧭 配合 MetaCubeXD | 优雅的面板，管理节点、规则、连接 |
+| 🧭 内置 MetaCubeXD | 面板随包分发，管理节点、规则、连接；点一下就能更新 |
 | 🌍 局域网代理 | mixed 7890，全屋设备可走 NAS 代理 |
 | 📦 geoip 预置 | 首次启动无需公网下载，开箱即用 |
 | ⚖️ 协议合规 | 附 GPLv3（mihomo）+ MIT（应用） |
@@ -49,8 +50,8 @@
 | 端口 | 用途 |
 |------|------|
 | `7890` | 混合代理（HTTP / SOCKS5，系统代理出口） |
-| `9090` | Clash API（MetaCubeXD 面板控制） |
-| `9092` | 自带状态页（桌面入口） |
+| `9090` | Clash API + **内置 MetaCubeXD 面板**（`/ui/`） |
+| `9092` | 状态页（更新 / 订阅 / 规则等维护入口） |
 
 ---
 
@@ -87,16 +88,16 @@ fnapp install /path/to/mihomo-core-1.0.3-iframe.fpk
 - 节点数 / 规则数
 - **订阅状态**（订阅 provider + 节点数）
 
-### 第二步：用 MetaCubeXD 面板控制
+### 第二步：打开内置的 MetaCubeXD 面板
 
-1. 打开 **MetaCubeXD** 面板（[另一独立 App](https://github.com/techysy/metacubexd-fnos)）
-2. 填 API 地址：
+1. 点桌面图标 **Mihomo 面板**，或访问：
    ```
-   http://<你的NAS-IP>:9090
+   http://<你的NAS-IP>:9090/ui/
    ```
+   面板和 API 同源，**打开就是连好的**，不用再填 API 地址
    > ⚠️ 用 NAS 的**局域网 IP**（如 `192.168.31.101`），不要用 `127.0.0.1`
-3. 在面板里**添加订阅 / 节点**
-4. 即可管理节点、切换规则、查看连接
+2. 在面板里**添加订阅 / 节点**、切换规则、查看连接
+3. 需要更新内核 / 面板、改自定义规则时，打开状态页 `http://<你的NAS-IP>:9092`
 
 ### 第三步：设备走代理
 
@@ -110,9 +111,9 @@ fnapp install /path/to/mihomo-core-1.0.3-iframe.fpk
 
 ## 🖼️ 界面预览
 
-| 状态页 | MetaCubeXD 面板 |
+| 状态页 | 内置 MetaCubeXD 面板 |
 |--------|----------------|
-| 显示内核在线状态、版本、节点/规则数 | 管理节点、规则、连接 |
+| 内核在线状态、版本、节点/规则数，一键更新内核与面板 | 管理节点、规则、连接（`9090/ui/`） |
 
 <img width="1080" height="653" alt="634201423-292c2f63-d6ca-41d0-9ef5-7476ae87c3b7" src="https://github.com/user-attachments/assets/7f1eedfe-b816-4fb9-b3be-ff7fe81516f9" />
 
@@ -141,9 +142,10 @@ ss -tln | grep -E ':9090|:7890|:9092'  # 确认已释放（应无输出）
   /vol4/@appcenter/mihomo-core/mihomoctl doctor
   ```
 
-### Q：MetaCubeXD 连不上？
-- 用 NAS 的局域网 IP，不要用 `127.0.0.1`
-- 确认 9090 端口可达（局域网内其他设备能 ping 通 NAS）
+### Q：面板打不开 / 页面空白？
+- 地址是 `http://<NAS-IP>:9090/ui/`（注意末尾 `/ui/`），用局域网 IP 不要用 `127.0.0.1`
+- 状态页「面板版本」显示「未安装」→ 点它装一下即可；显示版本但打不开 → 内核需要重启一次（`external-ui` 路由只在内核启动时注册），在状态页点「内核版本」走一次更新，或应用中心重启
+- 确认 9090 端口可达（局域网内其他设备能访问 NAS）
 
 ### Q：更新订阅后提示"新配置校验未通过"？
 订阅内容有问题（缺策略组、节点字段不合法、返回的是 HTML 登录页或 Base64 节点列表）。
@@ -175,7 +177,7 @@ cd /vol4/@appcenter/mihomo-core
 ## 🔗 相关链接
 
 - 📦 [Releases 下载](https://github.com/techysy/mihomo-core-fnos/releases)
-- 🖥️ [MetaCubeXD 面板](https://github.com/techysy/metacubexd-fnos)
+- 🎨 [MetaCubeXD 面板上游](https://github.com/MetaCubeX/metacubexd)（已内置，无需另装）
 - 📖 [项目源码](https://github.com/techysy/mihomo-core-fnos)
 - ⚙️ [mihomo 内核](https://github.com/MetaCubeX/mihomo)
 

@@ -190,6 +190,9 @@ class Backend(object):
         e.CUSTOM_RULES_PATH = os.path.join(data_dir, "custom-rules.txt")
         e.SUBSCRIPTION_PATH = os.path.join(data_dir, "subscription_url")
         e.LOG_PATH = os.path.join(data_dir, "mihomo.log")
+        # 面板目录与版本标记同样跟着数据目录走，否则 --data-dir 会写到真实面板上
+        e.UI_DIR = os.path.join(data_dir, e.UI_DIRNAME)
+        e.UI_VERSION_PATH = os.path.join(data_dir, "ui.version")
 
     # ── 通用 HTTP ──
     def _req(self, path, method="GET", payload=None, timeout=None, soft=False):
@@ -312,10 +315,23 @@ class Backend(object):
         return self._task("panel", "/api/update_panel")
 
     def panel_version(self):
+        return self.panel_state().get("version", "")
+
+    def panel_state(self):
         if self.local:
-            return self.local.panel_version()
-        d = self._req("/api/panel_version")
-        return d.get("version", "") if d.get("ok") else ""
+            d = self.local.panel_state()
+            d["path"] = getattr(self.local, "PANEL_PATH", "/ui/")
+            return d
+        r = self._req("/api/status", soft=True)
+        return {"version": r.get("panel_version") or "",
+                "installed": bool(r.get("panel_installed")),
+                "served": bool(r.get("panel_served")),
+                "path": r.get("panel_path") or "/ui/"}
+
+    def panel_check(self):
+        if self.local:
+            return self.local.do_panel_check()
+        return self._req("/api/panel_check")
 
     def rules(self):
         if self.local:
@@ -473,7 +489,9 @@ def cmd_doctor(be, ui, args):
         for pat, label in ((r"(?m)^mixed-port:\s*%d\s*$" % proxy_port, "mixed-port: %s" % proxy_port),
                            (r"(?m)^allow-lan:\s*true\s*$", "allow-lan: true"),
                            (r"(?m)^external-controller:.*%d" % api_port,
-                            "external-controller: 0.0.0.0:%s" % api_port)):
+                            "external-controller: 0.0.0.0:%s" % api_port),
+                           (r"(?m)^external-ui[ \t]*:[ \t]*['\"]?ui['\"]?\s*$",
+                            "external-ui: ui（内置面板）")):
             if not re.search(pat, cfg_text):
                 miss.append(label)
         if miss:
@@ -517,16 +535,23 @@ def cmd_doctor(be, ui, args):
                 findings.append((L_WARN, name, "缺失",
                                  "首次启动会尝试从公网下载，失败时规则命中会变慢"))
 
-    # 7) 面板
+    # 7) 内置面板（MetaCubeXD，由内核 external-ui 托管）
     pv = d.get("panel_version") or ""
-    if pv:
-        findings.append((L_OK, "MetaCubeXD 面板", "v%s" % pv, ""))
-    elif port_open(9091):
-        findings.append((L_WARN, "MetaCubeXD 面板", ":9091 在监听但 /__version 无响应",
-                         "面板版本过旧（无版本接口），升级 metacubexd-fnos ≥ v1.271.0"))
+    installed = d.get("panel_installed")
+    served = d.get("panel_served")
+    ppath = d.get("panel_path") or "/ui/"
+    if installed and served:
+        det = ("v%s · 与 API 同源" % pv) if pv else "文件在位、已挂载（版本未知）"
+        findings.append((L_OK, "内置面板 %s" % ppath, det, ""))
+    elif installed and not served:
+        findings.append((L_WARN, "内置面板 %s" % ppath, "文件已就位，但内核未挂载 /ui",
+                         "mihomoctl panel update --yes（会注入 external-ui 并重启内核一次）"))
+    elif served:
+        findings.append((L_WARN, "内置面板 %s" % ppath, "/ui 已挂载但本地没有面板文件",
+                         "内核可能自动下载过，或目录被清空：mihomoctl panel update --yes"))
     else:
-        findings.append((L_WARN, "MetaCubeXD 面板", ":9091 未响应",
-                         "面板是独立应用（metacubexd-fnos），需单独安装；已装请确认其在运行"))
+        findings.append((L_WARN, "内置面板 %s" % ppath, "未安装",
+                         "mihomoctl panel update --yes（不需要另装面板应用）"))
 
     # 8) 磁盘 / 权限（仅本地）
     if be.local and data_dir:
@@ -775,24 +800,69 @@ def cmd_core(be, ui, args):
 
 def cmd_panel(be, ui, args):
     if args.sub == "version":
-        v = be.panel_version()
+        d = be.panel_state()
+        ver = d.get("version") or ""
         if args.json:
-            print(json.dumps({"ok": bool(v), "version": v}, ensure_ascii=False))
+            print(json.dumps({"ok": bool(d.get("installed")), "version": ver,
+                              "installed": d.get("installed"), "served": d.get("served"),
+                              "path": d.get("path") or "/ui/"}, ensure_ascii=False))
+        elif d.get("installed"):
+            ui.say("面板版本: " + ("v%s" % ver if ver else ui.warn("未知（内核自动下载的面板没有版本标记）")))
+            ui.kv("挂载", ui.ok("已挂载 %s" % (d.get("path") or "/ui/")) if d.get("served")
+                  else ui.warn("未挂载（需重启内核让 external-ui 生效）"))
         else:
-            ui.say("面板版本: " + ("v%s" % v if v else
-                                   ui.warn("未检测到（面板 :9091 未响应；metacubexd-fnos 需单独安装且 ≥ v1.271.0）")))
-        return EXIT_OK if v else EXIT_FAIL
+            ui.say(ui.warn("面板未安装") + "  运行: mihomoctl panel update --yes（无需另装面板应用）")
+        return EXIT_OK if d.get("installed") else EXIT_FAIL
+    if args.sub == "check":
+        d = be.panel_check()
+        if args.json:
+            print(json.dumps(d, ensure_ascii=False, indent=2))
+        if not d.get("ok"):
+            ui.say(ui.bad("检查失败") + "  %s" % d.get("message", ""))
+            return EXIT_FAIL
+        ui.kv("当前", ("v%s" % d["current"]) if d.get("current")
+              else (ui.warn("已安装（版本未知）") if d.get("installed") else ui.warn("未安装")))
+        ui.kv("最新", "v%s" % d.get("latest"))
+        ui.kv("资产", d.get("asset") or "")
+        ui.kv("体积", human(d.get("size")))
+        ui.kv("挂载", ui.ok("是") if d.get("served") else ui.warn("否"))
+        ui.kv("结论", ui.ok("已是最新") if d.get("uptodate") else ui.warn("可安装/更新"))
+        return EXIT_OK
     if args.sub == "update":
         if not args.yes:
-            die("面板更新需加 --yes 确认", EXIT_CONFIRM)
+            die("面板安装/更新会写入 %s/ui 并可能重启内核一次（代理中断几秒）。加 --yes 确认"
+                % (args.data_dir or "数据目录"), EXIT_CONFIRM)
         d = be.update_panel()
         if args.json:
             print(json.dumps(d, ensure_ascii=False, indent=2))
         if d.get("ok"):
-            ui.say(ui.ok("面板更新完成") + "  %s" % d.get("message", ""))
+            ui.say(ui.ok("面板已就绪") + "  %s" % d.get("message", ""))
             return EXIT_OK
         ui.say(ui.bad("面板更新失败") + "  %s" % d.get("message", ""))
         return EXIT_FAIL
+    if args.sub == "prepare":
+        # 装配内置面板：装入随包静态文件 + 确保 config.yaml 挂上 external-ui。
+        # cmd/main 在内核启动前调用它，这样首次启动就有面板，不必再重启一次内核。
+        if not be.local:
+            die("panel prepare 需要本地模式（在 NAS 上运行，不加 --remote）", EXIT_USAGE)
+        e = be.local
+        steps = []
+        if not e.panel_installed():
+            copied, msg = e.seed_panel_files()
+            steps.append(msg if copied else ("跳过随包面板：%s" % msg))
+        else:
+            steps.append("面板文件已在位")
+        if os.path.isfile(e.CONFIG_PATH):
+            changed, ok, msg = e.ensure_external_ui()
+            steps.append(("已注入 external-ui" if changed else msg) if ok else ("注入失败：" + msg))
+            if not ok:
+                ui.say(ui.bad("；".join(steps)))
+                return EXIT_FAIL
+        else:
+            steps.append("config.yaml 尚不存在，external-ui 将在配置生成时写入")
+        if not args.quiet:
+            ui.say(ui.ok("面板装配完成") + "  " + "；".join(steps))
+        return EXIT_OK
     die("未知 panel 子命令：%s" % args.sub, EXIT_USAGE)
 
 
@@ -898,7 +968,7 @@ def cmd_version(be, ui, args):
         out.update(app_version=be.local.APP_VERSION, core_binary=be.local.CORE_BIN or "",
                    data_dir=be.local.DATA_DIR, arch=be.local.core_arch(),
                    config=be.local.CONFIG_PATH, api=be.local.CLASH_API,
-                   panel=be.local.PANEL_API, port=be.local.PORT,
+                   panel=be.local.panel_download_url(), port=be.local.PORT,
                    auth=bool(be.local.API_KEY))
     else:
         h = be.health()
@@ -979,8 +1049,8 @@ def build_parser():
     s.add_argument("sub", choices=["check", "update"])
     s.set_defaults(func=cmd_core)
 
-    s = sub.add_parser("panel", parents=[common], help="MetaCubeXD 面板")
-    s.add_argument("sub", choices=["version", "update"])
+    s = sub.add_parser("panel", parents=[common], help="内置 MetaCubeXD 面板（内核 /ui）")
+    s.add_argument("sub", choices=["version", "check", "update", "prepare"])
     s.set_defaults(func=cmd_panel)
 
     s = sub.add_parser("logs", parents=[common], help="查看运行日志尾部")

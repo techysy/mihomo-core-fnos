@@ -5,13 +5,24 @@
 提供三块能力：
   1. 状态页：内核 / 面板 / 订阅状态，所有交互使用页面内嵌的自定义模态对话框
      （确认 → 分步进度 → 结果），不再使用浏览器原生 confirm / alert。
-  2. 局域网 JSON API：状态、订阅更新、内核热更新、面板更新、自定义规则、
+  2. 局域网 JSON API：状态、订阅更新、内核热更新、面板安装与更新、自定义规则、
      配置校验、日志尾部、任务进度。
   3. 稳健性：原子写盘、写入前 `mihomo -t` 校验、失败回滚、超时 + 重试 + 体积上限、
      任务互斥（同一时刻只允许一个更新）、可选 API 密钥。
+
+面板（MetaCubeXD）由内核自带的 external-ui 托管，与 Clash API 同一个端口
+（http://<NAS>:9090/ui/），不需要单独安装面板应用：
+  - config.yaml 缺 external-ui 时由本模块补齐（订阅刷新后同样补），内核据此挂载 /ui；
+  - 面板静态文件装到 <数据目录>/ui，版本记在 <数据目录>/ui.version（放在 ui 之外：
+    内核判断「目录为空才自动下载」，标记文件混进去会让它误判已有面板）；
+  - 安装/更新走内核 release 的 compressed-dist.tgz，安全解压后整目录原子替换。
+注意：`PUT /configs` 走 executor.ApplyConfig，只重建监听与规则，**不会**重新注册 /ui
+路由（只有启动时的 hub.ApplyConfig → applyRoute 才会 SetUIPath）。所以首次挂上面板
+需要重启内核，之后换文件不用 —— /ui 是 FileServer，每次请求都读盘。
 """
 import gzip
 import http.server
+import io
 import json
 import os
 import platform
@@ -21,6 +32,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
@@ -43,8 +55,7 @@ PORT = _port_env("MIHOMO_STATUS_PORT", 9092)
 PROXY_PORT = str(_port_env("MIHOMO_PROXY_PORT", 7890))
 API_PORT = str(_port_env("MIHOMO_API_PORT", 9090))
 CLASH_API = os.environ.get("MIHOMO_CLASH_API", "http://127.0.0.1:%s" % API_PORT)
-PANEL_API = os.environ.get("MIHOMO_PANEL_API", "http://127.0.0.1:9091")
-APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.1.7")
+APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.0")
 # 可选：设置后所有「会改状态」的接口需要 X-Api-Key 请求头或 ?key= 查询参数
 API_KEY = os.environ.get("MIHOMO_STATUS_KEY", "").strip()
 # 跳过 `mihomo -t` 配置校验（校验本身不可用时逃生用，默认不跳过）
@@ -52,14 +63,18 @@ SKIP_CONFIG_TEST = os.environ.get("MIHOMO_SKIP_CONFIG_TEST", "") == "1"
 CORE_ASSET_ARCH = os.environ.get("MIHOMO_CORE_ARCH", "").strip()
 
 MIHOMO_REPO = os.environ.get("MIHOMO_REPO", "MetaCubeX/mihomo")
+# 面板上游：MetaCubeXD 官方前端，release 资产 compressed-dist.tgz 就是可直接托管的静态站
+PANEL_REPO = os.environ.get("MIHOMO_PANEL_REPO", "MetaCubeX/metacubexd")
+PANEL_ASSET = os.environ.get("MIHOMO_PANEL_ASSET", "compressed-dist.tgz")
 # GitHub 地址可覆盖：内网 / 直连困难时可指向镜像（与自测离线模式使用同一入口）
 GH_API = os.environ.get("MIHOMO_GITHUB_API", "https://api.github.com").rstrip("/")
 GH_BASE = os.environ.get("MIHOMO_GITHUB_BASE", "https://github.com").rstrip("/")
 UA = "mihomo-core/" + APP_VERSION
 
-# 体积上限：订阅 8MB，内核 64MB（防止超大响应打爆内存）
+# 体积上限：订阅 8MB，内核 64MB，面板 32MB（防止超大响应打爆内存）
 MAX_SUB_BYTES = 8 * 1024 * 1024
 MAX_CORE_BYTES = 64 * 1024 * 1024
+MAX_PANEL_BYTES = 32 * 1024 * 1024
 MAX_BODY_BYTES = 64 * 1024
 
 
@@ -92,6 +107,13 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.yaml")
 CUSTOM_RULES_PATH = os.path.join(DATA_DIR, "custom-rules.txt")
 SUBSCRIPTION_PATH = os.path.join(DATA_DIR, "subscription_url")
 LOG_PATH = os.path.join(DATA_DIR, "mihomo.log")
+# 面板静态文件目录 = 内核 external-ui 指向的目录（相对 -d 数据目录，故写 "ui"）
+UI_DIRNAME = "ui"
+UI_DIR = os.path.join(DATA_DIR, UI_DIRNAME)
+# 版本标记放在 ui 之外：内核按「目录是否为空」决定要不要自动下载
+UI_VERSION_PATH = os.path.join(DATA_DIR, "ui.version")
+# 内核挂载面板的路径（external-ui 固定为 /ui，与 API 同端口同源）
+PANEL_PATH = "/ui/"
 
 BRAND = "#ff6a00"  # 橙色主题
 
@@ -294,13 +316,33 @@ def core_arch():
     return core_arch_candidates()[0]
 
 
-def clash_api(path, method="GET", payload=None, timeout=4, retries=0):
-    """调 Clash API；失败返回 None（读接口用）。"""
-    body = None
+def clash_secret():
+    """读 config.yaml 的顶层 secret（内核开了鉴权时所有 API 调用都要带）。"""
+    try:
+        with open(CONFIG_PATH, encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                m = re.match(r"^secret[ \t]*:[ \t]*(.*)$", ln)
+                if m:
+                    return m.group(1).strip().strip("'\"")
+    except Exception:
+        pass
+    return ""
+
+
+def _clash_headers(payload):
     hdr = {"User-Agent": UA, "Accept": "application/json"}
     if payload is not None:
-        body = json.dumps(payload).encode()
         hdr["Content-Type"] = "application/json"
+    sec = clash_secret()
+    if sec:
+        hdr["Authorization"] = "Bearer " + sec
+    return hdr
+
+
+def clash_api(path, method="GET", payload=None, timeout=4, retries=0):
+    """调 Clash API；失败返回 None（读接口用）。"""
+    body = json.dumps(payload).encode() if payload is not None else None
+    hdr = _clash_headers(payload)
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(CLASH_API + path, data=body, headers=hdr, method=method)
@@ -317,11 +359,8 @@ def clash_api(path, method="GET", payload=None, timeout=4, retries=0):
 
 def clash_api_strict(path, method="GET", payload=None, timeout=10):
     """调 Clash API 并返回 (ok, message)。"""
-    body = None
-    hdr = {"User-Agent": UA, "Accept": "application/json"}
-    if payload is not None:
-        body = json.dumps(payload).encode()
-        hdr["Content-Type"] = "application/json"
+    body = json.dumps(payload).encode() if payload is not None else None
+    hdr = _clash_headers(payload)
     try:
         req = urllib.request.Request(CLASH_API + path, data=body, headers=hdr, method=method)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -447,7 +486,7 @@ class TaskState(object):
 TASKS = {
     "core": TaskState("core", ["检查最新版本", "下载内核", "解压与校验", "替换二进制", "重启内核"]),
     "subscription": TaskState("subscription", ["拉取订阅", "改写端口与局域网设置", "注入自定义规则", "校验配置", "写入并热重载"]),
-    "panel": TaskState("panel", ["请求面板更新", "等待面板完成", "回读面板版本"]),
+    "panel": TaskState("panel", ["检查最新面板版本", "下载面板", "解压并校验", "替换面板文件", "挂载 /ui 并回读版本"]),
 }
 
 
@@ -539,9 +578,13 @@ def _force_top_key(data, key, line):
 
 
 def transform_subscription(data):
-    """强制本应用端口 + allow-lan（改写缺失即补），并注入 custom rule-provider。"""
+    """强制本应用端口 + allow-lan（缺失即补），挂上内置面板，并注入 custom rule-provider。
+
+    订阅返回的是整份新配置，external-ui 不强制就会随每次更新丢失（面板打不开）。
+    """
     for key, line in SUB_PORT_KEYS.items():
         data = _force_top_key(data, key, line)
+    data = external_ui_needed(data)[1]
     return inject_custom_rules(data)
 
 
@@ -961,43 +1004,514 @@ def _human(n):
     return "%dB" % int(n)
 
 
+def _proxy_opener(proxy_url):
+    """走指定代理的 opener（直连失败时的兜底通道），只认我们给的这一个代理。
+
+    urllib 会按 no_proxy / 系统「本地地址不走代理」设置绕过本机地址；真实下载
+    目标是 github.com 一类外部域名，不在绕过名单里，所以兜底确实生效。
+    """
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+
+
+def _proxy_usable():
+    """本机 mixed 端口是否可能可用：内核进程在，或状态 API 已有应答。"""
+    return _core_alive() or bool(api_version())
+
+
+def panel_proxy_url():
+    """面板下载兜底用的代理地址（默认为本机 mixed 端口，可用环境变量覆盖）。"""
+    return os.environ.get("MIHOMO_PANEL_PROXY") or "http://127.0.0.1:%s" % PROXY_PORT
+
+
+def http_download_panel(url, dest, timeout=300, max_bytes=None):
+    """下载面板包：先直连，失败再走本机 mixed 端口（7890）兜底。
+
+    返回 (字节数, 实际使用的通道)。两条路都失败时抛最后一次异常。
+    max_bytes 必须在调用时读全局值 —— 写成默认参数会在定义时冻结，
+    测试与运维都改不动上限。
+    """
+    max_bytes = max_bytes or MAX_PANEL_BYTES
+    last = None
+    for label, proxy in (("direct", None), ("proxy", panel_proxy_url())):
+        if proxy and not _proxy_usable():
+            continue          # 内核没跑，代理兜底必然失败，直接跳过
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            if proxy:
+                target = _proxy_opener(proxy).open(req, timeout=timeout)
+            else:
+                target = urllib.request.urlopen(req, timeout=timeout)
+            got = _stream_to_file(target, dest, max_bytes)
+            return got, label
+        except Exception as e:
+            last = e
+            cleanup_tmp(dest)
+            continue
+    raise (last if isinstance(last, HttpError) else HttpError("下载失败: %s" % last))
+
+
+def _stream_to_file(resp, dest, max_bytes):
+    """流式写盘（.part → 原子改名），带体积上限。"""
+    part = dest + ".part"
+    got = 0
+    try:
+        with resp, open(part, "wb") as f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                got += len(chunk)
+                if got > max_bytes:
+                    raise HttpError("下载超过大小上限 %d 字节" % max_bytes)
+                f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, dest)
+        return got
+    finally:
+        cleanup_tmp(part)
+
+
+# 面板 release 查询缓存（与内核更新同样：一次点击会先「检查」再「更新」）
+_PANEL_RELEASE_CACHE = {"ts": 0.0, "rel": None}
+_PANEL_RELEASE_TTL = 90.0
+
+
+def panel_seed_dir():
+    """随包分发的面板文件目录（安装即用，不必等联网下载）。
+
+    MIHOMO_PANEL_DIST 可显式指定（打包/测试用），否则按随包布局找。
+    """
+    cands = []
+    env = (os.environ.get("MIHOMO_PANEL_DIST") or "").strip()
+    if env:
+        cands.append(env)
+    # fnOS 安装后随包文件可能在 APP_DIR 或其 target/ 子目录（与内核二进制同规则）
+    parent = os.path.dirname(APP_DIR)
+    cands += [os.path.join(APP_DIR, "panel-dist"),
+              os.path.join(APP_DIR, "target", "panel-dist"),
+              os.path.join(parent, "panel-dist"),
+              os.path.join(parent, "target", "panel-dist")]
+    for cand in cands:
+        if cand and os.path.isfile(os.path.join(cand, "index.html")):
+            return cand
+    return None
+
+
+def seed_panel_files(force=False):
+    """把随包的面板静态文件复制进 UI_DIR（目录已有内容则跳过）。
+
+    返回 (copied, message)。内核的自动下载只在目录为空时触发，所以这一步
+    同时避免了首次启动去联网拉面板。
+    """
+    if not force and os.path.isdir(UI_DIR) and os.listdir(UI_DIR):
+        return (False, "面板目录已有文件")
+    src = panel_seed_dir()
+    if not src:
+        return (False, "安装包内没有 panel-dist（面板需联网安装）")
+    tmp = UI_DIR + ".seed"
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        shutil.copytree(src, tmp)
+        if not os.path.isfile(os.path.join(tmp, "index.html")):
+            return (False, "随包面板缺少 index.html")
+        if os.path.isdir(UI_DIR):
+            shutil.rmtree(UI_DIR, ignore_errors=True)
+        os.makedirs(os.path.dirname(UI_DIR), exist_ok=True)
+        os.rename(tmp, UI_DIR)
+    except Exception as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return (False, "复制随包面板失败: %s" % e)
+    # 随包版本由打包时写入的 .panel-version 记录
+    ver = ""
+    try:
+        with open(os.path.join(src, ".panel-version"), encoding="utf-8") as f:
+            ver = normalize_version(f.read().strip())
+    except Exception:
+        ver = ""
+    if ver:
+        try:
+            atomic_write(UI_VERSION_PATH, ver + "\n")
+        except Exception:
+            pass
+    return (True, "已装入随包面板%s" % ("（v%s）" % ver if ver else ""))
+
+
+def panel_download_url():
+    """内核自动下载面板用的固定链接（latest 形式，镜像场景走 GH_BASE）。
+
+    内核只在面板目录为空时下载它，所以不需要钉版本；我们自己的更新流程
+    始终按 release API 查到的具体 tag 下载。
+    """
+    return "%s/%s/releases/latest/download/%s" % (GH_BASE, PANEL_REPO, PANEL_ASSET)
+
+
+def panel_release():
+    """查询 MetaCubeXD 最新 release 的 compressed-dist.tgz（失败抛 HttpError）。"""
+    info = http_get_json("%s/repos/%s/releases/latest" % (GH_API, PANEL_REPO),
+                         timeout=15, retries=2)
+    tag = (info.get("tag_name") or "").strip()
+    if not tag:
+        raise HttpError("未获取到面板最新版本号")
+    url = ""
+    size = 0
+    for a in (info.get("assets") or []):
+        if (a.get("name") or "") == PANEL_ASSET:
+            url = a.get("browser_download_url") or ""
+            size = a.get("size") or 0
+            break
+    if not url:
+        # 拿不到资产清单（限流 / 镜像精简）：按固定命名拼 URL
+        url = "%s/%s/releases/download/%s/%s" % (GH_BASE, PANEL_REPO, tag, PANEL_ASSET)
+    elif GH_BASE not in url:
+        url = GH_BASE + urllib.parse.urlparse(url).path
+    return {"tag": tag, "version": normalize_version(tag), "asset": PANEL_ASSET,
+            "url": url, "size": size, "name": info.get("name") or tag}
+
+
+def panel_release_cached(force=False):
+    now = time.time()
+    if not force and _PANEL_RELEASE_CACHE["rel"] and now - _PANEL_RELEASE_CACHE["ts"] < _PANEL_RELEASE_TTL:
+        return _PANEL_RELEASE_CACHE["rel"]
+    rel = panel_release()
+    _PANEL_RELEASE_CACHE["rel"] = rel
+    _PANEL_RELEASE_CACHE["ts"] = now
+    return rel
+
+
+def do_panel_check(task=None):
+    """只查面板版本，不下载。"""
+    cur = panel_version()
+    try:
+        rel = panel_release_cached()
+    except HttpError as e:
+        code = getattr(e, "code", None)
+        hint = "（GitHub API 限流，请稍后重试或改用代理）" if code == 403 else ""
+        return {"ok": False, "message": "检查面板更新失败: %s%s" % (e, hint)}
+    except Exception as e:
+        return {"ok": False, "message": "检查面板更新失败: %s" % e}
+    latest = rel["version"]
+    behind = bool(cur) and ver_tuple(cur) < ver_tuple(latest)
+    uptodate = bool(cur) and not behind
+    if not cur:
+        msg = "面板未安装，最新 v%s" % latest if not panel_installed() \
+            else "面板已安装但版本未知，最新 v%s" % latest
+    elif uptodate:
+        msg = "已是最新版本 v%s" % cur
+    else:
+        msg = "v%s → v%s" % (cur, latest)
+    return {"ok": True, "current": cur, "latest": latest, "tag": rel["tag"],
+            "asset": rel["asset"], "url": rel["url"], "size": rel["size"],
+            "uptodate": uptodate, "installed": panel_installed(),
+            "served": panel_served(), "message": msg}
+
+
+def panel_installed():
+    """面板静态文件是否已在位（有 index.html）。"""
+    return os.path.isfile(os.path.join(UI_DIR, "index.html"))
+
+
+_PANEL_SERVED_CACHE = {"ts": 0.0, "val": False}
+_PANEL_SERVED_TTL = 10.0
+
+
+def panel_served(timeout=4, force=False):
+    """内核是否已挂载 /ui —— external-ui 路由只在内核启动时注册，热重载不会补上。
+
+    状态页每 5 秒刷一次，这里做 10 秒缓存，避免内核离线时反复空等超时。
+    """
+    now = time.time()
+    if not force and now - _PANEL_SERVED_CACHE["ts"] < _PANEL_SERVED_TTL:
+        return _PANEL_SERVED_CACHE["val"]
+    val = False
+    try:
+        req = urllib.request.Request(CLASH_API + PANEL_PATH, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            head = r.read(256).decode("utf-8", "replace").lower()
+            val = r.status == 200 and ("<" in head or "doctype" in head)
+    except Exception:
+        val = False
+    _PANEL_SERVED_CACHE["ts"] = now
+    _PANEL_SERVED_CACHE["val"] = val
+    return val
+
+
+def panel_state():
+    """面板三态汇总：版本 / 文件在位 / 内核已挂载。"""
+    return {"version": panel_version(), "installed": panel_installed(),
+            "served": panel_served()}
+
+
+def panel_version():
+    """已安装面板的版本（读 ui.version 标记；内核自动下载的面板没有标记，返回空）。"""
+    try:
+        with open(UI_VERSION_PATH, encoding="utf-8", errors="replace") as f:
+            return normalize_version(f.read().strip())
+    except Exception:
+        return ""
+
+
+def _read_config_text():
+    try:
+        with open(CONFIG_PATH, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+
+def external_ui_needed(data=None):
+    """配置里是否已指向本应用的面板目录。返回 (要不要改, 新配置文本)。"""
+    if data is None:
+        data = _read_config_text()
+    if not data:
+        return (False, data)
+    m = re.search(r"(?m)^external-ui[ \t]*:[ \t]*(.*)$", data)
+    want = UI_DIRNAME
+    have = (m.group(1).strip().strip("'\"") if m else "")
+    if have == want:
+        # 目录已指向本应用面板：只补 external-ui-url（缺失时），不触发重启
+        url_want = panel_download_url()
+        if re.search(r"(?m)^external-ui-url[ \t]*:", data):
+            return (False, data)
+        return (True, _force_top_key(data, "external-ui-url",
+                                     "external-ui-url: %s" % url_want))
+    new = _force_top_key(data, "external-ui", "external-ui: %s" % want)
+    if not re.search(r"(?m)^external-ui-url[ \t]*:", new):
+        new = _force_top_key(new, "external-ui-url",
+                             "external-ui-url: %s" % panel_download_url())
+    return (True, new)
+
+
+def ensure_external_ui(write=True):
+    """确保 config.yaml 挂上面板目录；改动时先 `mihomo -t` 校验再原子写入。
+
+    返回 (changed, ok, message)。write=False 只报告要不要改。
+    """
+    data = _read_config_text()
+    if not data:
+        return (False, False, "config.yaml 不存在或不可读")
+    changed, new = external_ui_needed(data)
+    if not changed:
+        return (False, True, "已配置 external-ui")
+    if not write:
+        return (True, True, "需要注入 external-ui")
+    new_path = CONFIG_PATH + ".new"
+    try:
+        atomic_write(new_path, new)
+    except Exception as e:
+        cleanup_tmp(new_path)
+        return (True, False, "写入临时配置失败: %s" % e)
+    ok_test, why = run_config_test(new_path)
+    if not ok_test:
+        cleanup_tmp(new_path)
+        return (True, False, "注入 external-ui 后校验未通过，保持原配置：%s" % why)
+    try:
+        os.replace(new_path, CONFIG_PATH)
+    except Exception as e:
+        cleanup_tmp(new_path)
+        return (True, False, "替换配置失败: %s" % e)
+    return (True, True, "已注入 external-ui（%s）" % why)
+
+
+def _safe_extract_tgz(tgz_path, dest, max_total=None):
+    """安全解压 tar.gz：拒绝越界路径与特殊文件，限制总量。
+
+    与内核 component/updater 的 untgz 同口径（保留成员路径，不剥顶层目录），
+    剥单顶层目录的工作交给 _panel_root_dir，行为与内核 moveDir 一致。
+    """
+    max_total = max_total or MAX_PANEL_BYTES * 4
+    os.makedirs(dest, exist_ok=True)
+    dest_root = os.path.normpath(dest)
+    total = 0
+    with tarfile.open(tgz_path, "r:gz") as tar:
+        for member in tar:
+            name = (member.name or "").replace("\\", "/")
+            parts = [p for p in name.split("/") if p and p != "."]
+            if name.startswith("/") or ".." in parts:
+                raise HttpError("压缩包包含越界路径：%s" % member.name)
+            target = os.path.normpath(os.path.join(dest, *parts)) if parts else dest_root
+            # 归档根（"./"）会归到 dest 本身，那是合法的目录项，不算越界
+            if target != dest_root and not target.startswith(dest_root + os.sep):
+                raise HttpError("压缩包包含越界路径：%s" % member.name)
+            if member.isdir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            if not member.isfile():
+                continue          # 符号链接 / 设备 / FIFO：一律跳过
+            total += member.size or 0
+            if total > max_total:
+                raise HttpError("解压后体积超过上限 %s" % _human(max_total))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            src = tar.extractfile(member)
+            if src is None:
+                continue
+            with src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+    return total
+
+
+def _panel_root_dir(path):
+    """若解压结果只有一个顶层目录（如 dist/），返回它；否则返回原路径。"""
+    try:
+        entries = os.listdir(path)
+    except OSError:
+        return path
+    if len(entries) == 1 and os.path.isdir(os.path.join(path, entries[0])) \
+            and not os.path.isfile(os.path.join(path, "index.html")):
+        return os.path.join(path, entries[0])
+    return path
+
+
+def _restart_core_and_wait(seconds=45):
+    """重启内核（让 external-ui 路由生效），等 API 与 /ui 就绪。
+
+    优先用内核自带的 `POST /restart`：它只 re-exec 内核自己，状态页进程不受影响，
+    任务能正常跑完并返回结果。走 cmd/main restart 会把状态页一起停掉（stop 里
+    包含 status.pid），进行中的请求就断了 —— 只作为兜底。
+
+    返回 (api_ok, ui_ok, 说明)。
+    """
+    want = api_version()
+    ok, msg = clash_api_strict("/restart", "POST", timeout=10)
+    if not ok:
+        main_sh = find_main_script()
+        if not main_sh:
+            return (False, False, "无法重启内核（/restart 不可用：%s；也未找到 cmd/main）" % msg)
+        try:
+            subprocess.Popen(["bash", main_sh, "restart"],
+                             stdout=open(os.path.join(DATA_DIR, "mihomo.log"), "a"),
+                             stderr=subprocess.STDOUT, cwd=APP_DIR)
+            msg = "已通过 cmd/main restart 重启"
+        except Exception as e:
+            return (False, False, "重启内核失败: %s" % e)
+    else:
+        msg = "内核已自重启"
+    api_ok = False
+    end = time.time() + seconds
+    while time.time() < end:
+        cur = api_version()
+        # 版本变化或进程换过都算起来了；空串说明还没就绪
+        if cur:
+            api_ok = True
+            break
+        time.sleep(1.5)
+    ui_ok = panel_served(force=True, timeout=4) if api_ok else False
+    for _ in range(6):
+        if ui_ok:
+            break
+        time.sleep(1.5)
+        ui_ok = panel_served(force=True, timeout=4)
+    return (api_ok, ui_ok, msg if api_ok else "内核重启后状态 API 未就绪")
+
+
 def do_update_panel(task=None):
-    """触发 MetaCubeXD 面板自更新（面板自己写自己的 www）。"""
+    """安装 / 更新内置面板（MetaCubeXD）。
+
+    查版本 → 下载 compressed-dist.tgz（直连失败走本机代理）→ 安全解压校验 →
+    整目录原子替换 → 确保 config.yaml 挂了 external-ui → 若 /ui 未挂载则重启内核。
+    任一步失败都保留原面板。
+    """
     def step(i, detail=""):
         if task:
             task.goto(i, detail)
 
-    step(0, "请求面板 %s/upgrade …" % PANEL_API)
+    step(0, "检查最新面板版本…")
     try:
-        req = urllib.request.Request(PANEL_API + "/upgrade", data=b"", method="POST",
-                                    headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=180) as r:
-            raw = r.read().decode("utf-8", "replace")
+        rel = panel_release_cached()
+    except HttpError as e:
+        code = getattr(e, "code", None)
+        hint = "（GitHub API 限流，请稍后重试或改用代理）" if code == 403 else ""
+        return {"ok": False, "message": "检查更新失败: %s%s" % (e, hint)}
     except Exception as e:
-        return {"ok": False, "message": "面板不可达或更新失败: %s" % e}
-    step(1, "面板已返回，回读版本…")
+        return {"ok": False, "message": "检查更新失败: %s" % e}
+    new_ver, url = rel["version"], rel["url"]
+    cur = panel_version()
+    if cur and ver_tuple(cur) >= ver_tuple(new_ver):
+        served = panel_served()
+        if served:
+            return {"ok": True, "message": "已是最新版本 v%s" % cur,
+                    "panel_version": cur, "uptodate": True}
+        # 版本已是最新但内核没挂载 /ui（例如首次注入 external-ui）：继续走挂载流程
+
+    step(1, "下载 %s…" % rel["asset"])
+    tmp_tgz = os.path.join(DATA_DIR, "panel.new.tgz")
+    tmp_dir = os.path.join(DATA_DIR, "panel.new")
+    cleanup_tmp(tmp_tgz)
+    shutil.rmtree(tmp_dir, ignore_errors=True)
     try:
-        d = json.loads(raw) if raw.strip() else {}
-    except Exception:
-        d = {"ok": True, "message": "面板已执行更新（返回非 JSON）", "raw": raw[:200]}
+        nbytes, channel = http_download_panel(url, tmp_tgz)
+    except Exception as e:
+        cleanup_tmp(tmp_tgz)
+        return {"ok": False, "message": "下载失败: %s" % e}
+
+    step(2, "解压并校验…")
+    try:
+        _safe_extract_tgz(tmp_tgz, tmp_dir)
+        root = _panel_root_dir(tmp_dir)
+        if not os.path.isfile(os.path.join(root, "index.html")):
+            raise HttpError("解压后没找到 index.html，包内容不对")
+    except Exception as e:
+        cleanup_tmp(tmp_tgz)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {"ok": False, "message": "解压/校验失败: %s" % e}
+
+    step(3, "替换面板文件…")
+    old_dir = UI_DIR + ".old"
+    shutil.rmtree(old_dir, ignore_errors=True)
+    marker_new = UI_VERSION_PATH + ".new"
+    try:
+        if os.path.isdir(UI_DIR):
+            os.rename(UI_DIR, old_dir)
+        try:
+            os.rename(root, UI_DIR)
+        except Exception:
+            if os.path.isdir(old_dir) and not os.path.isdir(UI_DIR):
+                os.rename(old_dir, UI_DIR)       # 回滚
+            raise
+        atomic_write(marker_new, new_ver + "\n")
+        os.replace(marker_new, UI_VERSION_PATH)
+    except Exception as e:
+        cleanup_tmp(tmp_tgz, marker_new)
+        shutil.rmtree(UI_DIR, ignore_errors=True)
+        if os.path.isdir(old_dir):
+            try:
+                os.rename(old_dir, UI_DIR)
+            except OSError:
+                pass
+        return {"ok": False, "message": "替换失败: %s" % e}
+    shutil.rmtree(old_dir, ignore_errors=True)
+    cleanup_tmp(tmp_tgz)
+
+    step(4, "挂载 /ui 并回读版本…")
+    changed, cfg_ok, cfg_msg = ensure_external_ui()
+    note = ""
+    if not cfg_ok:
+        if not os.path.isfile(CONFIG_PATH):
+            # 还没有配置（内核没跑过）：文件已就位，等配置生成时再挂
+            note = "config.yaml 尚不存在，external-ui 将在配置生成时一并写入"
+        else:
+            return {"ok": False, "message": "面板文件已就位，但配置注入失败：%s" % cfg_msg,
+                    "panel_version": new_ver}
+    elif not panel_served(force=True):
+        if not _core_alive():
+            note = "内核未运行，启动后即挂载 %s" % PANEL_PATH
+        else:
+            api_ok, ui_ok, hint = _restart_core_and_wait()
+            if not api_ok:
+                note = "%s；面板文件已就位，请在应用中心重启应用后生效" % hint
+            elif not ui_ok:
+                note = "内核已重启，但 /ui 尚未就绪（稍后刷新状态页）"
     ver = panel_version()
-    step(2, "面板版本 %s" % (ver or "未知"))
-    if isinstance(d, dict):
-        d.setdefault("panel", PANEL_API)
-        d["panel_version"] = ver
-        if d.get("ok") and not d.get("message"):
-            d["message"] = "面板已更新%s" % ("（v%s）" % ver if ver else "")
-        return d
-    return {"ok": True, "message": "面板已更新", "panel_version": ver}
-
-
-def panel_version():
-    try:
-        raw = http_get(PANEL_API + "/__version", timeout=5, retries=0)
-        d = json.loads(raw.decode("utf-8", "replace"))
-        return normalize_version(d.get("version", ""))
-    except Exception:
-        return ""
+    msg = "面板 v%s 已%s（%s，%s）" % (ver or new_ver, "安装" if not cur else "更新",
+                                     rel["asset"], _human(nbytes))
+    if channel == "proxy":
+        msg += "，经本机代理下载"
+    if note:
+        msg = "%s%s" % (msg, "（%s）" % note)
+    return {"ok": True, "message": msg, "panel_version": ver or new_ver,
+            "current": cur, "latest": new_ver, "served": panel_served(force=True),
+            "config_changed": changed, "installed": True}
 
 
 def tail_log(lines=200, max_bytes=262144):
@@ -1123,6 +1637,7 @@ def status_payload():
         tasks[k] = {"state": t.state, "step": t.step, "detail": t.detail,
                     "running": t._running, "message": t.message}
 
+    panel = panel_state()
     return {
         "ok": ver is not None,
         "app_version": APP_VERSION,
@@ -1134,7 +1649,10 @@ def status_payload():
         "subscription_configured": sub_configured,
         "subscription_name": sub_name,
         "sub_proxies": sub_proxies,
-        "panel_version": panel_version(),
+        "panel_version": panel["version"],
+        "panel_installed": panel["installed"],
+        "panel_served": panel["served"],
+        "panel_path": PANEL_PATH,
         "custom_rules": len(read_rules()),
         "core_binary": CORE_BIN or "",
         "arch": core_arch(),
@@ -1225,24 +1743,28 @@ PAGE = """<!doctype html>
   }
 </style></head><body>
 <div class="wrap">
+@@HINT@@
   <div class="brand">Mihomo <span>Core</span> <span class="ver" id="appVer">v@@APP_VERSION@@</span></div>
-  <div class="sub">mihomo 内核代理服务 · mixed @@PROXY_PORT@@ · Clash API @@API_PORT@@</div>
+  <div class="sub">mihomo 内核代理服务 · mixed @@PROXY_PORT@@ · Clash API @@API_PORT@@ · 面板 @@API_PORT@@@@PANEL_PATH@@</div>
   <div class="card">
     <div class="h">内核状态</div>
     <div class="row"><span class="k">Clash API (:@@API_PORT@@)</span><span id="api" class="pill down">检测中…</span></div>
     <div class="row"><span class="k">内核版本</span><span id="ver" class="v click" style="color:@@BRAND@@" title="点击检查并更新内核">—</span></div>
-    <div class="row"><span class="k">面板版本</span><span id="panelVer" class="v click" style="color:@@BRAND@@" title="点击更新 MetaCubeXD 面板（不中断代理）">—</span></div>
+    <div class="row"><span class="k">面板版本</span><span id="panelVer" class="v click" style="color:@@BRAND@@" title="点击检查并更新内置面板">—</span></div>
     <div class="row"><span class="k">模式</span><span id="mode" class="v">—</span></div>
     <div class="row"><span class="k">节点数</span><span id="nodes" class="v">—</span></div>
     <div class="row"><span class="k">规则数</span><span id="rules" class="v">—</span></div>
     <div class="row"><span class="k">订阅</span><span id="subs" class="v click" title="点击手动获取订阅">未配置</span></div>
     <div class="row"><span class="k">混合代理端口</span><span class="v">@@PROXY_PORT@@</span></div>
   </div>
-  <div class="card meta-tip" style="text-align:center;color:#888;font-size:13px;line-height:1.7">
-    <span class="meta-full"><a href="https://github.com/techysy/metacubexd-fnos" target="_blank" rel="noopener" style="color:@@BRAND@@;font-weight:600;text-decoration:none">MetaCubeXD</a> 面板用于控制节点 若未安装，可点击橙色文字下载<br>
-    已安装则在面板中填 API 地址 <a href="javascript:void(0)" onclick="copyApi()" title="点击复制" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">http://@@HOST@@:@@API_PORT@@</a> <span id="copiedTip" style="color:#1a9e4e;font-size:12px"></span></span>
-    <span class="meta-short"><a href="https://github.com/techysy/metacubexd-fnos" target="_blank" rel="noopener" style="color:@@BRAND@@;font-weight:600;text-decoration:none">MetaCubeXD</a> 面板用于控制节点<br>
-    API 地址 <a href="javascript:void(0)" onclick="copyApi()" title="点击复制" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">http://@@HOST@@:@@API_PORT@@</a> <span id="copiedTip2" style="color:#1a9e4e;font-size:12px"></span></span>
+  <div class="card" style="text-align:center">
+    <button class="btn primary" id="openPanel" onclick="openPanel()" style="width:100%;padding:11px 16px;font-size:14px">打开控制面板</button>
+    <div class="meta-tip" style="margin-top:9px;color:#888;font-size:12.5px;line-height:1.7">
+      <span class="meta-full">MetaCubeXD 面板已内置在 @@API_PORT@@@@PANEL_PATH@@，与 API 同源，打开即连，无需填地址、无需另装面板应用<br>
+      点上方「面板版本」可检查并更新面板</span>
+      <span class="meta-short">面板内置在 @@API_PORT@@@@PANEL_PATH@@，打开即连<br>
+      点「面板版本」可检查更新</span>
+    </div>
   </div>
 </div>
 
@@ -1257,7 +1779,12 @@ PAGE = """<!doctype html>
 
 <script>
 var HOST = '@@HOST@@', API_PORT = '@@API_PORT@@', PROXY_PORT = '@@PROXY_PORT@@';
-var PANEL_API = '@@PANEL@@';
+var PANEL_PATH = '@@PANEL_PATH@@';
+// 面板与 Clash API 同源同端口：内核 external-ui 直接挂在 /ui 上。
+// 主机名用「你打开状态页用的那个」，比服务端推导的局域网 IP 更可靠
+// （localhost / 域名 / IPv6 访问时服务端 IP 反而打不开）。
+var PANEL_HOST = (location.hostname || '@@HOST@@');
+var PANEL_URL = 'http://' + PANEL_HOST + ':' + API_PORT + PANEL_PATH;
 var BRAND_COLOR = '@@BRAND@@';
 var API_KEY = new URLSearchParams(location.search).get('key') || '';
 
@@ -1489,23 +2016,11 @@ async function api(path, method, payload){
   return d;
 }
 
-/* ── 复制 API 地址 ─────────────────────────────── */
-function copyApi(){
-  var url = 'http://' + HOST + ':' + API_PORT;
-  var tips = [document.getElementById('copiedTip'), document.getElementById('copiedTip2')];
-  function hit(){ tips.forEach(function(t){ if(t){ t.textContent = '已复制 ✓'; setTimeout(function(){ t.textContent=''; }, 2000); } }); }
-  if(navigator.clipboard && navigator.clipboard.writeText){
-    navigator.clipboard.writeText(url).then(hit, function(){ fallbackCopy(url) && hit(); });
-  } else { if(fallbackCopy(url)) hit(); }
-}
-function fallbackCopy(text){
-  var ta = document.createElement('textarea');
-  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-  document.body.appendChild(ta); ta.select();
-  var done = false;
-  try{ done = document.execCommand('copy'); }catch(e){}
-  document.body.removeChild(ta);
-  return done;
+/* ── 打开内置面板 ─────────────────────────────── */
+function openPanel(){
+  var el = document.getElementById('openPanel');
+  if(el){ el.disabled = true; setTimeout(function(){ el.disabled = false; }, 800); }
+  window.open(PANEL_URL, '_blank', 'noopener');
 }
 
 /* ── 三个可点击操作 ─────────────────────────────── */
@@ -1551,14 +2066,54 @@ function humanSize(n){
   return (i ? v.toFixed(1) : v) + ' ' + u[i];
 }
 
-function updatePanel(){
+var PANEL_STEPS = ['检查最新面板版本','下载面板','解压并校验','替换面板文件','挂载 /ui 并回读版本'];
+
+async function updatePanel(){
+  if(BUSY.panel) return;
+  var el = document.getElementById('panelVer');
+  var cur = el.textContent || '';
+  el.style.color = '#888';
+  el.textContent = '检查中…';
+  var chk;
+  try{ chk = await api('/api/panel_check'); }
+  catch(e){ chk = {ok:false, message:'检查失败：' + e}; }
+  el.style.color = BRAND_COLOR;
+  el.textContent = cur;
+  if(!chk.ok){
+    Modal.result('检查面板更新失败', '<div>' + esc(chk.message || '未知原因') + '</div>' +
+      '<div class="m-note">状态页只做检查，没有改动任何文件。</div>', false);
+    return;
+  }
+  if(!chk.installed){
+    runTask({
+      task: 'panel',
+      title: '安装 MetaCubeXD 面板',
+      steps: PANEL_STEPS,
+      confirmTitle: '安装内置面板？',
+      confirmBody: '<div>将下载 MetaCubeXD 官方静态文件 <code>v' + esc(chk.latest) +
+        '</code>（约 ' + humanSize(chk.size) + '）并挂到 <code>:@@API_PORT@@@@PANEL_PATH@@</code>。</div>' +
+        '<div class="m-note">不需要再单独安装面板应用；下载校验通过才会落盘，' +
+        '首次挂载需重启内核让 /ui 生效，代理中断几秒。</div>',
+      okLabel: '开始安装',
+      url: '/api/update_panel', method: 'POST',
+      okTitle: '面板已安装', failTitle: '面板安装失败'
+    });
+    return;
+  }
+  if(chk.uptodate && chk.served !== false){
+    Modal.result('已是最新', '<div>当前面板 <code>v' + esc(chk.current || '?') +
+      '</code> 已是上游最新版。</div><div class="m-note">上游发布新版后再点即可更新。</div>', true);
+    return;
+  }
   runTask({
     task: 'panel',
     title: '更新 MetaCubeXD 面板',
-    steps: ['请求面板更新','等待面板完成','回读面板版本'],
+    steps: PANEL_STEPS,
     confirmTitle: '更新 MetaCubeXD 面板？',
-    confirmBody: '<div>将请面板拉取上游最新版并替换自身静态文件。</div>' +
-      '<div class="m-note">只影响面板页面，代理与内核不重启，通常十几秒完成。</div>',
+    confirmBody: '<div>将从 <code>v' + esc(chk.current || '?') + '</code> 更新到 <b>v' + esc(chk.latest) +
+      '</b><br>资产 <code>' + esc(chk.asset || 'compressed-dist.tgz') + '</code> · 约 ' + humanSize(chk.size) +
+      '</div><div class="m-note">下载校验通过才会替换面板文件，任一步失败都保留原面板；' +
+      '换文件不需要重启内核，代理不中断。</div>',
     okLabel: '开始更新',
     url: '/api/update_panel', method: 'POST',
     okTitle: '面板已更新', failTitle: '面板更新失败'
@@ -1595,17 +2150,20 @@ async function load(){
 
     var pv = document.getElementById('panelVer');
     if(!BUSY.panel && !(tasks.panel && tasks.panel.running)){
+      pv.onclick = updatePanel;
+      pv.style.color = '@@BRAND@@';
       if(d.panel_version){
         pv.textContent = 'v' + d.panel_version;
-        pv.onclick = updatePanel;
-        pv.style.color = '@@BRAND@@';
-        pv.title = '点击更新 MetaCubeXD 面板（不中断代理）';
+        pv.title = '点击检查并更新内置面板（不中断代理）';
+      } else if(d.panel_installed){
+        pv.textContent = '已安装（版本未知）';
+        pv.title = '面板文件已就位但没有版本标记（内核自动下载所致）：点击可装上官方版并记录版本';
+      } else if(d.panel_served){
+        pv.textContent = '已挂载';
+        pv.title = '点击安装面板文件';
       } else {
-        pv.textContent = '未检测到';
-        pv.onclick = null;
-        pv.style.color = '#999';
-        pv.title = '未检测到 MetaCubeXD 面板（' + PANEL_API + ' 无响应）：' +
-          '面板是独立应用（metacubexd-fnos），需单独安装；若已装请确认其版本 ≥ v1.271.0 并在运行';
+        pv.textContent = '未安装';
+        pv.title = '点击安装内置面板（MetaCubeXD，装到 @@API_PORT@@@@PANEL_PATH@@）';
       }
     } else { pv.textContent = '更新中…'; pv.onclick = null; }
 
@@ -1644,14 +2202,22 @@ load(); setInterval(load, 5000);
 """
 
 
-def render_page():
+def render_page(note=None):
+    """渲染状态页。note='panel_not_ready' 时提示面板尚未挂载（桌面图标走这条路进来）。"""
+    hint = ""
+    if note == "panel_not_ready":
+        hint = ('<div style="background:#fff7ed;border:1px solid #ffd7ad;border-radius:10px;'
+                'padding:10px 14px;margin-bottom:14px;color:#8a4b00;font-size:13px;line-height:1.6">'
+                '面板还没挂载到内核上：点上面「面板版本」安装并挂载，'
+                '或在应用中心重启应用后重试。</div>')
     out = (PAGE
+           .replace("@@HINT@@", hint)
            .replace("@@HOST@@", LAN_IP)
            .replace("@@BRAND@@", BRAND)
            .replace("@@APP_VERSION@@", APP_VERSION)
            .replace("@@PROXY_PORT@@", str(PROXY_PORT))
            .replace("@@API_PORT@@", str(API_PORT))
-           .replace("@@PANEL@@", PANEL_API))
+           .replace("@@PANEL_PATH@@", PANEL_PATH))
     return out
 
 
@@ -1776,8 +2342,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/status":
             self._safe(status_payload)
         elif path == "/api/health":
+            panel = panel_state()
             self._safe(lambda: {"ok": True, "app_version": APP_VERSION,
-                               "core_version": api_version(), "panel_version": panel_version(),
+                               "core_version": api_version(), "panel_version": panel["version"],
+                               "panel_installed": panel["installed"], "panel_served": panel["served"],
                                "arch": core_arch(), "auth": bool(API_KEY), "time": int(time.time())})
         elif path == "/api/task_status":
             name = (query.get("name") or "").strip()
@@ -1788,16 +2356,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(t.snapshot())
         elif path == "/api/core_check":
             self._safe(do_core_check)
+        elif path == "/api/panel_check":
+            self._safe(do_panel_check)
         elif path == "/api/custom_rules":
             rules = read_rules()
             self._json({"ok": True, "rules": rules, "count": len(rules),
                         "path": CUSTOM_RULES_PATH})
         elif path == "/api/panel_version":
-            ver = panel_version()
-            if ver:
-                self._json({"ok": True, "version": ver, "panel": PANEL_API})
+            panel = panel_state()
+            if panel["installed"]:
+                self._json({"ok": True, "version": panel["version"],
+                            "served": panel["served"], "path": PANEL_PATH,
+                            "message": "" if panel["version"] else "版本未知（内核自动下载的面板没有版本标记）"})
             else:
-                self._json({"ok": False, "message": "面板不可达（%s）" % PANEL_API})
+                self._json({"ok": False, "installed": False, "served": False,
+                            "message": "面板未安装（%s 无文件）" % PANEL_PATH})
         elif path == "/api/logs":
             try:
                 n = max(1, min(2000, int(query.get("tail", "200"))))
@@ -1806,8 +2379,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._safe(lambda: tail_log(n))
         elif path in ("/", "/index.html"):
             self._send(200, render_page(), "text/html; charset=utf-8")
+        elif path.rstrip("/") == "/ui":
+            # 桌面图标入口（app/ui/config 指向 :9092/ui/）：内核已挂面板就直接过去，
+            # 还没挂上时退回状态页 —— 页面会说明「面板版本：未安装」并给一键安装，
+            # 比把用户丢给一个打不开的 9090 空白页有用。
+            if panel_served():
+                self._redirect_to_panel()
+            else:
+                self._send(200, render_page(note="panel_not_ready"),
+                           "text/html; charset=utf-8")
         else:
             self._send(200, render_page(), "text/html; charset=utf-8")
+
+    def _redirect_to_panel(self):
+        """跳到内核上的面板，主机名沿用请求里的（localhost / 域名 / IP 都不会跳错）。"""
+        host = (self.headers.get("Host") or "").split(":")[0] or LAN_IP
+        self.send_response(302)
+        self.send_header("Location", "http://%s:%s%s" % (host, API_PORT, PANEL_PATH))
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
     def _safe(self, fn):
         try:
@@ -1912,8 +2503,54 @@ class Server(socketserver.ThreadingTCPServer):
             pass
 
 
+def bootstrap_panel():
+    """启动时把面板挂上：装入随包文件 → 缺 external-ui 就注入 → 注入成功则重启一次。
+
+    只在「配置确实有改动」时重启，避免每次启动都中断代理；任何失败都不影响
+    状态页启动（面板可以点「面板版本」手动装）。
+    """
+    notes = []
+    try:
+        if not panel_installed():
+            copied, msg = seed_panel_files()
+            if copied:
+                notes.append(msg)
+    except Exception as e:
+        notes.append("装入随包面板异常: %s" % e)
+    try:
+        if not os.path.isfile(CONFIG_PATH):
+            notes.append("config.yaml 尚不存在，external-ui 将在配置生成时写入")
+            return "；".join(notes) if notes else None
+        changed, ok, msg = ensure_external_ui()
+    except Exception as e:
+        return "注入 external-ui 异常: %s" % e
+    if not changed:
+        return "；".join(notes) if notes else None
+    if not ok:
+        notes.append(msg)
+        return "；".join(notes)
+    notes.append("已注入 external-ui")
+    if not _core_alive():
+        notes.append("内核未运行，启动后生效")
+        return "；".join(notes)
+    api_ok, ui_ok, hint = _restart_core_and_wait(seconds=30)
+    notes.append(hint if api_ok else hint)
+    if not ui_ok:
+        notes.append("/ui 尚未就绪")
+    else:
+        notes.append("面板挂载于 %s%s" % (CLASH_API, PANEL_PATH))
+    return "；".join(notes)
+
+
 def main():
     os.makedirs(DATA_DIR, exist_ok=True)
+    note = bootstrap_panel()
+    if note:
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write("[%s] panel bootstrap: %s\n" % (time.strftime("%F %T"), note))
+        except Exception:
+            pass
     httpd = Server(("0.0.0.0", PORT), Handler)
     try:
         httpd.serve_forever()

@@ -94,6 +94,30 @@ jobs:
           curl -fL --retry 3 -o app/geosite.dat "${BASE}/geosite.dat" || { echo "geosite.dat 下载失败"; exit 1; }
           ls -lh app/geoip.metadb app/geosite.dat
 
+      # ── 下载内置面板（MetaCubeXD 静态文件，随包分发）──────────
+      - name: 下载 MetaCubeXD 面板
+        run: |
+          set -euo pipefail
+          TAG=$(curl -s "https://api.github.com/repos/MetaCubeX/metacubexd/releases/latest" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
+          [ -n "$TAG" ] || { echo "ERROR: 获取面板版本失败"; exit 1; }
+          echo "metacubexd tag: $TAG"
+          curl -fL --retry 3 -o panel.tgz \
+            "https://github.com/MetaCubeX/metacubexd/releases/download/${TAG}/compressed-dist.tgz"
+          rm -rf app/panel-dist && mkdir -p app/panel-dist
+          tar -xzf panel.tgz -C app/panel-dist
+          # 上游 compressed-dist.tgz 的产物直接落在包根（index.html 等）；
+          # 万一将来改成单顶层目录，这里把它剥平，保证 index.html 在 app/panel-dist 下
+          if [ ! -f app/panel-dist/index.html ]; then
+            inner=$(find app/panel-dist -mindepth 1 -maxdepth 1 -type d | head -1)
+            [ -n "$inner" ] && [ -f "$inner/index.html" ] || { echo "ERROR: 面板包里没有 index.html"; exit 1; }
+            mv "$inner"/* app/panel-dist/ && rmdir "$inner"
+          fi
+          echo "$TAG" > app/panel-dist/.panel-version
+          rm -f panel.tgz
+          echo "面板版本: $(cat app/panel-dist/.panel-version)"
+          du -sh app/panel-dist
+          ls app/panel-dist | head -8
+
       # ── 下载 fnpack ──────────────────────────────────────────
       - name: Download fnpack
         env:
@@ -153,12 +177,14 @@ jobs:
             python3 scripts/gen_icon.py .
           fi
           ls -lh ICON.PNG ICON_256.PNG
-          # 桌面窗口图标必须随包存在（app/ui/config 引用 images/icon_{0}.png）；
+          # 桌面窗口图标必须随包存在（app/ui/config 引用 images/panel_{0}.png）；
           # 缺失时 v1.1.6 及之前桌面标题栏显示破图占位
-          for f in app/ui/images/icon_64.png app/ui/images/icon_128.png app/ui/images/icon_256.png; do
+          for f in app/ui/images/panel_64.png app/ui/images/panel_128.png app/ui/images/panel_256.png; do
             [ -f "$f" ] || { echo "ERROR: 缺少桌面图标 $f"; exit 1; }
           done
           ls -lh app/ui/images/
+          # 内置面板必须随包（cmd/main 启动时复制进数据目录，首启不必联网）
+          [ -f app/panel-dist/index.html ] || { echo "ERROR: 缺少内置面板 app/panel-dist"; exit 1; }
 
       # ── 打包 (url + iframe 双变体) ───────────────────────────
       - name: Remove symlinks

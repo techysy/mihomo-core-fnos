@@ -1,5 +1,45 @@
 # Changelog
 
+## [1.2.0] - 2026-11-30
+
+### 面板内置：不再依赖独立面板 fpk，统一走内核网关
+
+MetaCubeXD 面板改由 **mihomo 内核自带的 `external-ui`** 托管，与 Clash API 同一个端口同一个源：`http://<NAS-IP>:9090/ui/`。独立的面板应用（metacubexd-fnos，:9091）不再需要，可卸载。
+
+- **打开即连**：面板与 API 同源，不需要再手填 API 地址（上游 MetaCubeXD 在 `defaultBackendURL` 为空时回落到 `window.location.origin`）
+- **安装即用**：面板静态文件随包分发 —— 打包时下载上游 release 资产 `compressed-dist.tgz` 解到 `app/panel-dist`（约 9MB，不入库），`cmd/main` 在内核启动前复制进 `<数据目录>/ui` 并给 `config.yaml` 补 `external-ui: ui`，因此首启不必联网、也不会为挂面板多重启一次内核
+- **一键更新**：状态页点「面板版本」即检查并安装/更新（`GET /api/panel_check` 只查、`POST /api/update_panel` 执行）；下载校验通过才替换，任一步失败保留原面板；换文件不重启内核、代理不中断
+- **下载兜底**：直连 GitHub 失败时自动改走本机 mixed 端口（7890），可用 `MIHOMO_PANEL_PROXY` 覆盖
+- **安全解压**：拒绝越界路径与符号链接/设备文件、限制解压总量（与内核 `component/updater` 的 `untgz` 同口径），单顶层目录布局（`dist/`）自动剥平；整目录原子替换，失败回滚
+- **版本标记在 ui 之外**：写 `<数据目录>/ui.version` 而不是 `ui/.version` —— 内核按「目录是否为空」决定要不要自动下载，标记文件混进去会让它误判已有面板
+- **订阅刷新不丢面板**：`transform_subscription` 一并强制 `external-ui`（订阅返回的是整份新配置，不强制就会随每次更新丢失）
+- **桌面图标**：fnOS 每个 fpk 只能注册一个桌面图标（`desktop_applaunchname` 必须等于 `<appname>.Application`，已在 NAS 上核对 15 个已装应用确认），所以把唯一的图标改成面板入口，并换用 **MetaCubeXD 官方 logo**（`app/ui/images/panel_{64,128,256}.png`，取自上游 `pwa-512x512.png`）—— 原来的深蓝底白 M 看不出是什么；图标端口指向状态页 `:9092/ui/`，与 `service_port` 保持一致（NAS 上所有应用的这两个值都相同，避免打包校验风险）
+- **状态页 `/ui/` 入口**：内核已挂载面板时 302 跳到 `http://<请求主机名>:9090/ui/`（主机名沿用请求头，localhost / 域名 / IPv6 都不会跳错）；尚未挂载时回落状态页并在顶部提示「点面板版本安装」，比把用户丢给一个空白页有用
+- **状态页底部**：删掉 metacubexd-fnos 的 GitHub 下载链接与「填 API 地址」提示，改为「打开控制面板」按钮
+- **`external-ui` 路由只在内核启动时注册**：`PUT /configs` 走 `executor.ApplyConfig`，不重新注册 `/ui`（只有启动时的 `hub.ApplyConfig → applyRoute` 会 `SetUIPath`）—— 已读 mihomo 源码确认。因此首次挂面板需要重启内核一次，代码与文档都按这条真实行为实现；重启优先用内核自带 `POST /restart`（原地 re-exec，状态页进程不受影响），`cmd/main restart` 只作兜底（它会连状态页一起停掉，进行中的请求就断了）
+- **`/ui` 不受 secret 保护**：内核把 `/ui` 注册在鉴权分组之外（`hub/route/server.go`），所以面板探测与打开都不需要密钥；同时给 `clash_api` / `clash_api_strict` 补上 `Authorization`（读 `config.yaml` 顶层 `secret`），订阅带密钥时热重载与重启不再被 401 挡住
+
+### CLI 与体检
+
+- `mihomoctl panel version|check|update --yes|prepare`：状态（含已安装 / 已挂载）、只查上游、安装或更新、装配（`cmd/main` 启动前调用）
+- `mihomoctl doctor` 的面板项改查内置面板三态（文件在位 / `/ui` 已挂载 / 版本），并给出对应修复命令；关键设置检查增加 `external-ui: ui`
+- `mihomoctl panel version --json` 输出 `{ok, version, installed, served, path}`
+
+### 修复
+
+- **真实包一个文件都装不上**：用上游真实 `compressed-dist.tgz` 实测时发现，GNU tar 打出的归档含「归档根自身」成员 `./`，越界判定把它当成逃逸路径拒绝。改为按路径分量判断（丢掉空段与 `.`）并允许目标等于解压根；自测的假包同步改成带 `./` 目录项的真实结构，避免这类问题再只在线上暴露
+
+### 变更与兼容
+
+- **旧版独立面板可卸载**：metacubexd-fnos（:9091）不再被检测、引用或依赖；`MIHOMO_PANEL_API` 环境变量废弃，新增 `MIHOMO_PANEL_REPO` / `MIHOMO_PANEL_ASSET` / `MIHOMO_PANEL_PROXY` / `MIHOMO_PANEL_DIST`
+- 数据目录新增 `ui/`（面板静态文件）与 `ui.version`（面板版本）；卸载应用仍不删数据目录
+- 应用版本三处同步至 1.2.0（`manifest` / `app/status_server.py` / `cmd/main`）
+
+### 测试
+
+`scripts/selftest.py` 离线自测 **189 项全绿**（1.1.7 为 128 项）：新增内置面板全链路（external-ui 注入与幂等、下载→解压→原子替换、越界包拒绝且原面板完好、单顶层目录剥平、体积上限、直连失败走代理兜底、随包面板装配与版本回读、订阅改写保留 external-ui、状态三态字段）、假 Clash API 按真实内核语义建模（`/ui` 仅在启动挂载后可用、`POST /restart` 才让路由生效）、状态页 `/ui/` 的 302 与回落、页面不再出现 9091 / metacubexd-fnos 引用。另用上游真实 release 与无头 Chrome 实跑验证：状态页渲染、面板 v1.278.0 安装 161 个文件、MetaCubeXD 页面正常出图；并按 fnOS 安装后的 `target/` 布局验证 `panel prepare` 能找到随包面板且重复执行幂等。
+
+
 ## [1.1.7] - 2026-11-30
 
 ### 修复

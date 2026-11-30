@@ -7,6 +7,10 @@ app/mihomo
 app/geoip.metadb
 app/geosite.dat
 
+# 内置面板静态文件 (MetaCubeXD compressed-dist.tgz 解出, 约 9MB)
+# 由 .github/workflows/build-fpk.yml 打包时下载生成，不入库
+app/panel-dist/
+
 # 运行时数据
 *.log
 *.pid

@@ -12,16 +12,16 @@
 
 [下载](#下载) · [功能](#功能) · [快速开始](#快速开始) · [配置与订阅](#配置与订阅) · [命令行 mihomoctl](#命令行-mihomoctl) · [状态页 API](#状态页-api) · [更新日志](CHANGELOG.md) · [使用说明](docs/USER-GUIDE.md)
 
-<img src="https://github.com/user-attachments/assets/c46ff9d2-d7df-4b34-a07f-e85866b48aaa" width="860" alt="Mihomo Core 状态页与 MetaCubeXD 面板">
+<img src="https://github.com/user-attachments/assets/c46ff9d2-d7df-4b34-a07f-e85866b48aaa" width="860" alt="Mihomo Core 状态页（内置 MetaCubeXD 面板入口）">
 
 </div>
 
-独立的 mihomo 内核代理服务，作为 fnOS 应用随系统自启；节点切换、测速、连接查看交给 [MetaCubeXD 面板](https://github.com/techysy/metacubexd-fnos)（单独的 fnOS 应用）。
+独立的 mihomo 内核代理服务，作为 fnOS 应用随系统自启；**MetaCubeXD 面板已内置**，由内核直接托管在 `http://<NAS-IP>:9090/ui/`，与 API 同源、打开即连，不需要再单独安装面板应用。
 
 | 端口 | 用途 |
 | --- | --- |
 | `7890` | 混合代理（HTTP / SOCKS5），局域网设备的代理出口 |
-| `9090` | Clash API（控制端），供 MetaCubeXD 面板连接 |
+| `9090` | Clash API（控制端）+ 内置 MetaCubeXD 面板（`/ui/`） |
 | `9092` | 自带状态页（fnOS 桌面入口）+ 局域网 API |
 
 ## 下载
@@ -50,8 +50,8 @@
 
 </div>
 
-- **mihomo-core**（本应用）：运行 mihomo 内核，提供代理（7890）和控制 API（9090），附带状态页（9092）
-- **MetaCubeXD**（[metacubexd-fnos](https://github.com/techysy/metacubexd-fnos)，单独安装）：纯前端面板，连接 9090 切换节点 / 测延迟 / 看连接
+- **mihomo-core**（本应用）：运行 mihomo 内核，提供代理（7890）、控制 API 与内置面板（9090，面板在 `/ui/`），附带状态页（9092）
+- **MetaCubeXD 面板**（内置）：随包分发的官方静态文件，由内核 `external-ui` 托管，切换节点 / 测延迟 / 看连接，无需另装应用
 
 ## 功能
 
@@ -72,13 +72,13 @@
 - **订阅更新不覆盖**：自定义规则单独保存在数据目录的 `custom-rules.txt`，每次拉取订阅后以 `type: file` 的 rule-provider 重新注入，并在 `MATCH` 兜底规则之前插入 `RULE-SET,custom,💬 Ai平台`；注入**幂等**（v1.1.6 前重复刷新可能叠加多条）
 - **局域网 API 添加**：`POST /api/custom_rules` 追加规则并自动热重载，支持批量与删除（见 [状态页 API](#状态页-api)）
 
-**状态页**（`http://<NAS-IP>:9092`，fnOS 桌面入口）
+**状态页**（`http://<NAS-IP>:9092`，维护与更新入口）
 - **运行状态**：Clash API 在线 / 离线、内核版本、面板版本、模式、节点数、规则数、订阅状态，每 5 秒刷新
 - **页面内自定义对话框**（v1.1.6+）：点击「内核版本」「面板版本」「订阅」后，确认、分步进度、结果都在页面内的模态框里完成，样式与页面一致；**不再出现浏览器原生弹窗**（fnOS 桌面里那种带「x.x.x.x:9092 上的嵌入式页面显示」标题的系统框）。支持 Esc 取消 / 回车确认 / 点遮罩关闭，任务进行中不可误关；失败时定位到具体步骤并说明「原配置 / 原内核未被改动」
 - **内核热更新**（v1.1.2+）：点击「内核版本」→ 查询 GitHub 最新版 → 下载 → 解压校验 → 原子替换二进制 → 重启内核进程，无需重新发版；任一步失败都保留原内核
 - **多架构热更新**（v1.1.6+）：按本机 `platform.machine()` 选择上游资产（x86_64→amd64、aarch64→arm64、armv7l→armv7/armv6、riscv64、loongarch64 等），上游没有适配包时在下载前就明确拒绝；可用 `MIHOMO_CORE_ARCH` 手工指定
-- **面板版本与一键更新**：显示 MetaCubeXD 面板版本（读面板 `/__version`），点击触发面板自更新（调面板 `POST /upgrade`），需配合 metacubexd-fnos 的更新接口
-- **面板引导**：底部给出 MetaCubeXD 下载入口，以及按 NAS 局域网 IP 生成的 API 地址，点击即可复制
+- **内置面板与一键更新**：面板静态文件随包分发（`app/panel-dist` → 数据目录 `ui/`），点「面板版本」即检查并更新（下载上游 `compressed-dist.tgz`，安全解压后整目录原子替换，不重启内核、代理不中断）；直连失败自动走本机 7890 兜底
+- **统一入口**：底部「打开控制面板」按钮直达 `http://<当前主机>:9090/ui/`，与 API 同源，无需填地址
 
 **命令行 `mihomoctl`**（v1.1.6+，随包附带）
 - **不依赖状态页在线**：在 NAS 上直接 import 状态页同一套引擎，也可 `--remote http://<NAS>:9092` 从其他机器操作
@@ -95,12 +95,9 @@
 
 1. 从 [Releases](https://github.com/techysy/mihomo-core-fnos/releases/latest) 下载与架构对应的 fpk，在 fnOS 应用中心**手动安装**（安装时需同意许可协议）
 2. 应用中心 → Mihomo Core →「**应用设置**」，填写订阅名称（可留空）与订阅链接并保存；然后重启应用，或打开状态页点击「订阅」行立即拉取
-3. 打开桌面 **Mihomo Core** 状态页，确认「Clash API (:9090)」显示「在线」、节点数正常
-4. 安装并打开 [MetaCubeXD 面板](https://github.com/techysy/metacubexd-fnos)，API 地址填：
-   ```
-   http://<NAS-IP>:9090
-   ```
-   订阅配置里带有 `secret` 时，在面板里一并填写
+3. 打开桌面 **Mihomo 面板**（MetaCubeXD 图标），确认能正常列出节点 —— 面板与 API 同源（`9090/ui/`），打开即连，无需填写地址
+   （订阅配置里带 `secret` 时，面板会提示一并填写；fnOS 每个应用只能注册一个桌面图标，所以入口给了日常使用的面板）
+4. 需要看内核状态、热更新内核 / 面板、拉取订阅、改自定义规则时，打开状态页 `http://<NAS-IP>:9092`（页面内「打开控制面板」可回面板）
 5. 局域网设备（手机 / 电脑）把 HTTP 或 SOCKS5 代理指向 `<NAS-IP>:7890`
 
 > API 地址和代理地址请用 **NAS 的局域网 IP**（如 `192.168.31.101`），不要用 `127.0.0.1`（那是访问者自己的设备）。
@@ -167,6 +164,8 @@ DOMAIN-SUFFIX,example.com
 ├── custom-rules.txt     自定义规则（订阅更新不覆盖）
 ├── geoip.metadb         IP 库（每次启动从安装包覆盖）
 ├── geosite.dat          站点库（不存在时从安装包复制）
+├── ui/                  内置 MetaCubeXD 面板静态文件（内核 external-ui 指向这里）
+├── ui.version           已装面板版本（放在 ui 外：内核按「目录为空」决定是否自动下载）
 ├── cache.db             内核缓存
 ├── mihomo.log           内核、状态页与生命周期脚本日志
 └── mihomo.pid · status.pid
@@ -203,7 +202,8 @@ DOMAIN-SUFFIX,example.com
 | `rules file <路径\|->` | 从文件或 stdin 批量覆盖 |
 | `core check` | 只查上游最新版（含资产名与体积），不下载 |
 | `core update --yes` | 内核热更新（需 `--yes` 确认，会重启内核） |
-| `panel version` / `panel update --yes` | 面板版本 / 触发面板自更新 |
+| `panel version` / `panel check` / `panel update --yes` | 内置面板状态 / 查上游最新版 / 安装或更新（需 `--yes`） |
+| `panel prepare` | 装配内置面板：装入随包静态文件 + 给 config.yaml 补 `external-ui`（`cmd/main` 启动前调用） |
 | `logs [行数] [--grep 正则]` | 日志尾部，可按正则过滤 |
 | `start` / `stop` / `restart` / `status-svc` | 转调 `cmd/main` 生命周期（`stop` / `restart` 需 `--yes`） |
 | `api <路径> [方法] [JSON]` | 直通 Clash API，如 `api /proxies`、`api /configs PUT '{"path":"…"}'` |
@@ -230,17 +230,18 @@ mihomoctl logs 300 --grep "error|fatal"
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/status` | 内核在线、版本、模式、节点数、规则数、订阅状态、`panel_version`、`custom_rules`、`arch`、`data_dir`、端口、`tasks`（各任务进度）、`auth` |
+| GET | `/api/status` | 内核在线、版本、模式、节点数、规则数、订阅状态、`panel_version` / `panel_installed` / `panel_served` / `panel_path`、`custom_rules`、`arch`、`data_dir`、端口、`tasks`（各任务进度）、`auth` |
 | GET | `/api/health` | 轻量健康检查：应用版本、内核版本、面板版本、架构、是否需要密钥 |
 | POST | `/api/update_subscription` | 拉取订阅 → 强制端口与 `allow-lan` → 注入自定义规则 → `mihomo -t` 校验 → 原子写入 → 热重载；失败保留原配置 |
 | GET | `/api/core_check` | 只查上游最新版：`{ok, current, latest, tag, arch, asset, url, size, uptodate}` |
 | POST | `/api/update_core` | 内核热更新（**忽略请求体**，下载源只能由服务端查询）；已是最新返回 `{ok:true, uptodate:true}` |
-| POST | `/api/update_panel` | 触发 MetaCubeXD 面板更新 |
+| POST | `/api/update_panel` | 安装 / 更新内置面板：查上游 → 下载 `compressed-dist.tgz`（直连失败走 7890 兜底）→ 安全解压（拒绝越界路径）→ 整目录原子替换 → 确保 `external-ui` 已配 → 必要时重启内核挂载 `/ui`；任一步失败保留原面板 |
+| GET | `/api/panel_check` | 只查面板最新版：`{ok, current, latest, tag, asset, url, size, uptodate, installed, served}` |
 | GET | `/api/task_status?name=core\|subscription\|panel` | 任务分步进度（`state` / `step` / `detail` / `steps`），供页面模态框轮询 |
 | GET | `/api/custom_rules` | 列出自定义规则 `{ok, rules[], count, path}` |
 | POST | `/api/custom_rules` | `{"rule":"example.ai"}` 或 `{"action":"add\|remove\|set","rules":[…]}`：自动规范化类型、去重、原子写入并热重载 |
 | DELETE | `/api/custom_rules?rule=example.ai` | 删除一条规则 |
-| GET | `/api/panel_version` | 读 MetaCubeXD 面板版本 |
+| GET | `/api/panel_version` | 内置面板状态：`{ok, version, served, path}`；未安装时 `ok:false` 并说明 |
 | POST | `/api/config_test` | 用内核校验当前 `config.yaml` |
 | GET | `/api/logs?tail=200` | 日志尾部（最多 2000 行 / 256KB） |
 
@@ -325,7 +326,7 @@ python3 scripts/selftest.py            # 全部三套
 python3 scripts/selftest.py --only engine -v
 ```
 
-离线运行、不联网、不需要 NAS：用假 GitHub / 假面板 / 假内核 / 假订阅源，覆盖订阅改写与校验闸门、原子写盘与回滚、规则注入幂等、内核热更新各失败分支、任务互斥、接口状态码与鉴权、页面不含原生弹窗、CLI 本地与远程模式及退出码。`.github/workflows/tests.yml` 在 x86 与 ARM 两个 runner 上跑同一套检查。
+离线运行、不联网、不需要 NAS：用假 GitHub / 假内核 / 假订阅源 / 假 Clash API（含 `/ui` 挂载状态）与自造的面板压缩包，覆盖订阅改写与校验闸门、原子写盘与回滚、规则注入幂等、内核热更新各失败分支、**内置面板全链路**（external-ui 注入与幂等、下载→解压→原子替换、越界包拒绝、单顶层目录布局、体积上限、直连失败走代理兜底、随包面板装配、版本回读）、任务互斥、接口状态码与鉴权、页面不含原生弹窗、桌面入口 `/ui/` 的重定向与回落、CLI 本地与远程模式及退出码。`.github/workflows/tests.yml` 在 x86 与 ARM 两个 runner 上跑同一套检查。
 
 **版本号**
 
@@ -341,9 +342,12 @@ python3 scripts/selftest.py --only engine -v
 | `MIHOMO_PROXY_PORT` | `7890` | 混合代理端口（订阅改写按此值强制） |
 | `MIHOMO_API_PORT` | `9090` | Clash API 端口 |
 | `MIHOMO_CLASH_API` | `http://127.0.0.1:9090` | Clash API 完整地址 |
-| `MIHOMO_PANEL_API` | `http://127.0.0.1:9091` | MetaCubeXD 面板地址 |
+| `MIHOMO_PANEL_REPO` | `MetaCubeX/metacubexd` | 内置面板的上游仓库 |
+| `MIHOMO_PANEL_ASSET` | `compressed-dist.tgz` | 面板 release 资产名 |
+| `MIHOMO_PANEL_PROXY` | `http://127.0.0.1:<代理端口>` | 面板直连失败时的兜底代理 |
+| `MIHOMO_PANEL_DIST` | 随包 `panel-dist` | 面板静态文件来源目录（打包 / 测试用） |
 | `MIHOMO_DATA_DIR` | 由脚本位置推导 | 数据目录（`cmd/main` 传 `TRIM_PKGVAR`） |
-| `MIHOMO_APP_VERSION` | `1.1.6` | 状态页显示的应用版本 |
+| `MIHOMO_APP_VERSION` | `1.2.0` | 状态页显示的应用版本 |
 | `MIHOMO_STATUS_KEY` | 空（不鉴权） | 设置后写操作需带 `X-Api-Key` |
 | `MIHOMO_SKIP_CONFIG_TEST` | 空 | 设为 `1` 跳过 `mihomo -t` 校验（仅排障逃生用） |
 | `MIHOMO_CORE_ARCH` | 按 `platform.machine()` | 手工指定内核热更新的资产架构 |
@@ -362,7 +366,8 @@ python3 scripts/selftest.py --only engine -v
 - **内核热更新需要能访问 GitHub**：查询用 `api.github.com`（偶发 403 限流，稍后重试），下载失败会保留原内核。可用 `MIHOMO_GITHUB_API` / `MIHOMO_GITHUB_BASE` 指向镜像；`MIHOMO_CORE_ARCH` 可手工指定资产架构
 - **升级 fpk 会把内核还原为打包时的版本**：热更新适用于两次发版之间跟进上游
 - **状态页与局域网 API 默认无鉴权**（监听 `0.0.0.0:9092`，可触发内核更新、添加规则）。v1.1.6 起可设置 `MIHOMO_STATUS_KEY` 要求写操作带密钥（只读接口仍开放，便于监控采集）。Clash API 是否有 `secret` 取决于订阅内容。**无论如何都不要暴露到公网**
-- 内核热更新最后一步会重启内核，代理中断几秒（对话框里会先说明）；面板更新不重启内核
+- 内核热更新最后一步会重启内核，代理中断几秒（对话框里会先说明）；面板更新只换静态文件、不重启内核
+- `external-ui` 路由只在内核**启动**时注册（`PUT /configs` 热重载不会补上），所以首次挂上面板会重启内核一次；之后换面板文件不需要
 - 状态页对 `config.yaml` 的解析是文本级的（正则改写顶层键、统计 `- name:`），不是完整 YAML 解析：订阅里把 `proxies` 写在 `proxy-providers` 里、或用 YAML 锚点复用节点时，「节点数」可能偏小，以 MetaCubeXD 面板显示为准
 - `mihomoctl` 的订阅写入、规则覆盖、生命周期控制需要**在 NAS 上以应用用户运行**（本地模式）；`--remote` 模式下这些会受 API 密钥约束
 
@@ -376,9 +381,9 @@ python3 scripts/selftest.py --only engine -v
 
 ## 相关项目
 
-- [metacubexd-fnos](https://github.com/techysy/metacubexd-fnos)：MetaCubeXD 面板 fnOS 版（MIT），用它控制本内核
-- [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)：内核（GPLv3）
-- [MetaCubeX/metacubexd](https://github.com/MetaCubeX/metacubexd)：面板前端上游（MIT）
+- [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)：内核（GPLv3），本应用用它的 `external-ui` 托管面板
+- [MetaCubeX/metacubexd](https://github.com/MetaCubeX/metacubexd)：面板前端上游（MIT），其 release 资产 `compressed-dist.tgz` 就是内置的面板
+- [metacubexd-fnos](https://github.com/techysy/metacubexd-fnos)：旧版独立面板应用（v1.2.0 起不再需要，可卸载）
 
 ## 许可证
 

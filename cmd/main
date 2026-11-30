@@ -30,7 +30,7 @@ fi
 STATUS_PORT="${MIHOMO_STATUS_PORT:-9092}"
 PROXY_PORT="${MIHOMO_PROXY_PORT:-7890}"
 API_PORT="${MIHOMO_API_PORT:-9090}"
-APP_VERSION="${MIHOMO_APP_VERSION:-1.1.7}"
+APP_VERSION="${MIHOMO_APP_VERSION:-1.2.0}"
 PID_FILE="${DATA_DIR}/mihomo.pid"
 STATUS_PID_FILE="${DATA_DIR}/status.pid"
 CORE_CONFIG="${DATA_DIR}/config.yaml"
@@ -273,6 +273,9 @@ ensure_config() {
         seed=$(pkg_file config.yaml) || true
         [ -n "${seed}" ] && cp "${seed}" "${CORE_CONFIG}" 2>/dev/null && log "initialized config.yaml"
     fi
+    # 内置面板：装入随包静态文件 + 给 config.yaml 补 external-ui。
+    # 放在内核启动前做，这样首次启动 /ui 就挂上，不必再为面板重启一次内核。
+    ensure_panel
     if [ -f "${DATA_DIR}/subscription_url" ]; then
         local subdata=""
         subdata=$(head -n 1 "${DATA_DIR}/subscription_url" 2>/dev/null | tr -d '\r') || true
@@ -292,6 +295,19 @@ ensure_config() {
     # 清理上次中断留下的临时文件
     rm -f "${CORE_CONFIG}.new" "${CORE_CONFIG}.prev" "${DATA_DIR}/mihomo.new" \
           "${DATA_DIR}/mihomo.new.gz" "${DATA_DIR}"/*.part 2>/dev/null || true
+    return 0
+}
+
+ensure_panel() {
+    # 面板装配交给 mihomoctl（与状态页共用同一套引擎，不重复实现）：
+    # 1) 随包的 panel-dist 静态文件复制进 <数据目录>/ui（已有文件则不动）
+    # 2) config.yaml 缺 external-ui 时补上（内核据此在 9090 挂载 /ui）
+    # 任一步失败都只记日志：面板可以事后在状态页点「面板版本」装，不该挡住宿主启动。
+    have python3 || return 0
+    [ -f "${CTL_BIN}" ] || { log "ensure_panel: mihomoctl 不可用，跳过"; return 0; }
+    local out=""
+    out=$(python3 "${CTL_BIN}" --data-dir "${DATA_DIR}" --quiet panel prepare 2>&1)
+    log "ensure_panel: rc=$? ${out}"
     return 0
 }
 
@@ -333,6 +349,8 @@ mod.CONFIG_PATH = os.path.join(d, "config.yaml")
 mod.CUSTOM_RULES_PATH = os.path.join(d, "custom-rules.txt")
 mod.SUBSCRIPTION_PATH = os.path.join(d, "subscription_url")
 mod.LOG_PATH = os.path.join(d, "mihomo.log")
+mod.UI_DIR = os.path.join(d, "ui")
+mod.UI_VERSION_PATH = os.path.join(d, "ui.version")
 r = mod.do_update_subscription()
 print("sub update:", r.get("ok"), r.get("message"))
 sys.exit(0 if r.get("ok") else 1)
@@ -472,7 +490,8 @@ start_status() {
     MIHOMO_DATA_DIR="${DATA_DIR}" MIHOMO_CLASH_API="http://127.0.0.1:${API_PORT}" \
     MIHOMO_PROXY_PORT="${PROXY_PORT}" MIHOMO_API_PORT="${API_PORT}" \
     ${MIHOMO_STATUS_KEY:+MIHOMO_STATUS_KEY="${MIHOMO_STATUS_KEY}"} \
-    ${MIHOMO_PANEL_API:+MIHOMO_PANEL_API="${MIHOMO_PANEL_API}"} \
+    ${MIHOMO_PANEL_REPO:+MIHOMO_PANEL_REPO="${MIHOMO_PANEL_REPO}"} \
+    ${MIHOMO_PANEL_ASSET:+MIHOMO_PANEL_ASSET="${MIHOMO_PANEL_ASSET}"} \
     ${MIHOMO_GITHUB_API:+MIHOMO_GITHUB_API="${MIHOMO_GITHUB_API}"} \
     ${MIHOMO_GITHUB_BASE:+MIHOMO_GITHUB_BASE="${MIHOMO_GITHUB_BASE}"} \
     ${MIHOMO_SKIP_CONFIG_TEST:+MIHOMO_SKIP_CONFIG_TEST="${MIHOMO_SKIP_CONFIG_TEST}"} \

@@ -20,5 +20,9 @@ for f in mihomo status_server.py mihomoctl; do
         echo "[$(date '+%F %T')] WARN: 安装包内缺少 ${f}" | tee -a "${LOG}" 2>/dev/null
     fi
 done
+# 内置面板静态文件（缺失时面板要等联网下载，安装仍可用，只记 WARN）
+if [ ! -f "${APP_DIR}/panel-dist/index.html" ] && [ ! -f "${APP_DIR}/target/panel-dist/index.html" ]; then
+    echo "[$(date '+%F %T')] WARN: 安装包内缺少 panel-dist（内置面板），首次需联网安装" | tee -a "${LOG}" 2>/dev/null
+fi
 echo "[$(date '+%F %T')] data dir: ${DATA_DIR}" | tee -a "${LOG}" 2>/dev/null || true
 exit 0
