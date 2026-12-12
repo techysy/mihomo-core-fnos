@@ -30,7 +30,7 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| 飞牛 fnOS x86（Intel / AMD） | `mihomo-core-<版本>-x86.fpk` | url 版：桌面图标在浏览器新标签页打开状态页 |
+| 飞牛 fnOS x86（Intel / AMD） | `mihomo-core-<版本>-x86.fpk` | url 版：桌面图标在系统浏览器打开面板 |
 | 飞牛 fnOS x86（Intel / AMD） | `mihomo-core-<版本>-iframe-x86.fpk` | iframe 版：状态页嵌在 fnOS 桌面窗口里 |
 | 飞牛 fnOS ARM（aarch64） | `mihomo-core-<版本>-arm.fpk` | url 版 |
 | 飞牛 fnOS ARM（aarch64） | `mihomo-core-<版本>-iframe-arm.fpk` | iframe 版 |
@@ -78,7 +78,7 @@
 - **内核热更新**（v1.1.2+）：点击「内核版本」→ 查询 GitHub 最新版 → 下载 → 解压校验 → 原子替换二进制 → 重启内核进程，无需重新发版；任一步失败都保留原内核
 - **多架构热更新**（v1.1.6+）：按本机 `platform.machine()` 选择上游资产（x86_64→amd64、aarch64→arm64、armv7l→armv7/armv6、riscv64、loongarch64 等），上游没有适配包时在下载前就明确拒绝；可用 `MIHOMO_CORE_ARCH` 手工指定
 - **内置面板与一键更新**：面板静态文件随包分发（`app/panel-dist` → 数据目录 `ui/`），点「面板版本」即检查并更新（下载上游 `compressed-dist.tgz`，安全解压后整目录原子替换，不重启内核、代理不中断）；直连失败自动走本机 7890 兜底
-- **统一入口**：桌面图标**直接打开 MetaCubeXD 面板**（`app/ui/config` 的 url 指向 `:9092/ui/`，由状态页 302 到内核 `/ui/`；面板还没挂载时回落状态页并给一键安装提示，不会白屏）。面板右下角常驻「← 状态页」浮钮返回维护页，因此**不需要独立的面板 fpk**；浏览器访问 `:9092` 仍是状态页，底部高亮文字「**MetaCubeXD**」直达面板
+- **统一入口**：桌面图标**直接打开 MetaCubeXD 面板**（`app/ui/config` 的 url 指向 `:9092/ui/`，由状态页 302 到内核 `/ui/`；面板还没挂载时回落状态页并给一键安装提示，不会白屏）。面板右下角常驻「← 状态页」浮钮返回维护页，因此**不需要独立的面板 fpk**；浏览器访问 `:9092` 仍是状态页，底部高亮文字「**MetaCubeXD**」在当前窗口直达面板（v1.2.4 起不再新开窗口）
 
 **命令行 `mihomoctl`**（v1.1.6+，随包附带）
 - **不依赖状态页在线**：在 NAS 上直接 import 状态页同一套引擎，也可 `--remote http://<NAS>:9092` 从其他机器操作
@@ -346,7 +346,7 @@ python3 scripts/selftest.py --only engine -v
 | `MIHOMO_PANEL_PROXY` | `http://127.0.0.1:<代理端口>` | 面板直连失败时的兜底代理 |
 | `MIHOMO_PANEL_DIST` | 随包 `panel-dist` | 面板静态文件来源目录（打包 / 测试用） |
 | `MIHOMO_DATA_DIR` | 由脚本位置推导 | 数据目录（`cmd/main` 传 `TRIM_PKGVAR`） |
-| `MIHOMO_APP_VERSION` | `1.2.3` | 状态页显示的应用版本 |
+| `MIHOMO_APP_VERSION` | `1.2.4` | 状态页显示的应用版本 |
 | `MIHOMO_STATUS_KEY` | 空（不鉴权） | 设置后写操作需带 `X-Api-Key` |
 | `MIHOMO_SKIP_CONFIG_TEST` | 空 | 设为 `1` 跳过 `mihomo -t` 校验（仅排障逃生用） |
 | `MIHOMO_CORE_ARCH` | 按 `platform.machine()` | 手工指定内核热更新的资产架构 |

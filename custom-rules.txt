@@ -1,4 +1,5 @@
 DOMAIN-SUFFIX,ai
+DOMAIN-SUFFIX,ola.cv
 DOMAIN-SUFFIX,gorouter.app
 DOMAIN-SUFFIX,mirasim.ai
 DOMAIN-SUFFIX,mirasim.com.ai

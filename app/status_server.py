@@ -55,7 +55,7 @@ PORT = _port_env("MIHOMO_STATUS_PORT", 9092)
 PROXY_PORT = str(_port_env("MIHOMO_PROXY_PORT", 7890))
 API_PORT = str(_port_env("MIHOMO_API_PORT", 9090))
 CLASH_API = os.environ.get("MIHOMO_CLASH_API", "http://127.0.0.1:%s" % API_PORT)
-APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.3")
+APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.4")
 # 可选：设置后所有「会改状态」的接口需要 X-Api-Key 请求头或 ?key= 查询参数
 API_KEY = os.environ.get("MIHOMO_STATUS_KEY", "").strip()
 # 跳过 `mihomo -t` 配置校验（校验本身不可用时逃生用，默认不跳过）
@@ -1291,21 +1291,46 @@ PANEL_HOME_END = "/* mihomo-core:home-link end */"
 PANEL_HOME_JS = """%s
 ;(function () {
   var HOME = 'http://' + (location.hostname || '127.0.0.1') + ':%d/';
+  // 样式全部走面板自己的 DaisyUI v5 主题变量（--color-base-100/200/300、
+  // --color-base-content、--color-primary）：浅色/深色/自定义主题都自动贴合，
+  // 不再写死灰色。color-mix 处给实底 fallback，老内核 webview 忽略即退回纯色。
+  var CSS = [
+    '#mihomo-core-home{position:fixed;right:16px;bottom:16px;z-index:2147483647;',
+    'display:inline-flex;align-items:center;gap:6px;padding:7px 14px 7px 11px;',
+    'border-radius:999px;font:500 13px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans",sans-serif;',
+    'letter-spacing:.2px;text-decoration:none;white-space:nowrap;',
+    'color:var(--color-base-content,#18181b);',
+    'background:var(--color-base-200,#f6f7f9);',
+    'background:color-mix(in srgb,var(--color-base-200,#f6f7f9) 92%%,transparent);',
+    'border:1px solid rgba(128,128,128,.22);',
+    'border-color:color-mix(in srgb,var(--color-base-content,#18181b) 14%%,transparent);',
+    'box-shadow:0 1px 3px rgba(0,0,0,.10),0 1px 2px rgba(0,0,0,.06);',
+    'backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);cursor:pointer;',
+    'transition:transform .18s ease,box-shadow .18s ease,background-color .18s ease,border-color .18s ease,color .18s ease;}',
+    '#mihomo-core-home:hover{color:var(--color-primary,#605dff);',
+    'border-color:color-mix(in srgb,var(--color-primary,#605dff) 50%%,transparent);',
+    'background:var(--color-base-100,#fff);',
+    'background:color-mix(in srgb,var(--color-base-100,#fff) 95%%,transparent);',
+    'transform:translateY(-1px);',
+    'box-shadow:0 4px 14px rgba(0,0,0,.16),0 2px 5px rgba(0,0,0,.08);}',
+    '#mihomo-core-home:active{transform:translateY(0);box-shadow:0 1px 3px rgba(0,0,0,.10);}',
+    '#mihomo-core-home:focus-visible{outline:2px solid var(--color-primary,#605dff);outline-offset:2px;}',
+    '#mihomo-core-home svg{width:15px;height:15px;flex:0 0 auto;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round;}',
+    '@media (prefers-reduced-motion:reduce){#mihomo-core-home{transition:none;}}'
+  ].join('');
   function mount() {
     if (document.getElementById('mihomo-core-home')) return;
+    if (!document.getElementById('mihomo-core-home-style')) {
+      var st = document.createElement('style');
+      st.id = 'mihomo-core-home-style';
+      st.textContent = CSS;
+      (document.head || document.documentElement).appendChild(st);
+    }
     var a = document.createElement('a');
     a.id = 'mihomo-core-home';
     a.href = HOME;
-    a.textContent = '← 状态页';
     a.title = 'Mihomo Core 状态页（内核 / 面板更新、订阅、自定义规则）';
-    a.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:2147483647;'
-      + 'display:inline-flex;align-items:center;gap:4px;padding:6px 12px;'
-      + 'border-radius:999px;font-size:13px;line-height:1;text-decoration:none;'
-      + 'color:inherit;background:rgba(127,127,127,.28);'
-      + 'border:1px solid rgba(127,127,127,.45);backdrop-filter:blur(6px);'
-      + 'box-shadow:0 1px 4px rgba(0,0,0,.18);cursor:pointer;';
-    a.onmouseenter = function () { a.style.background = 'rgba(127,127,127,.5)'; };
-    a.onmouseleave = function () { a.style.background = 'rgba(127,127,127,.28)'; };
+    a.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg><span>状态页</span>';
     document.body.appendChild(a);
   }
   if (document.body) mount();
@@ -1970,7 +1995,7 @@ PAGE = """<!doctype html>
     <div class="row"><span class="k">混合代理端口</span><span class="v">@@PROXY_PORT@@</span></div>
   </div>
   <div class="card meta-tip" style="text-align:center;color:#888;font-size:13px;line-height:1.8">
-    <span class="meta-full">面板已内置，<a href="javascript:void(0)" onclick="openPanel(event)" title="新窗口打开 MetaCubeXD 面板" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">MetaCubeXD</a>（与 API 同源，打开即连，无需填地址）<br>
+    <span class="meta-full">面板已内置，<a href="javascript:void(0)" onclick="openPanel(event)" title="在当前窗口打开 MetaCubeXD 面板" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">MetaCubeXD</a>（与 API 同源，打开即连，无需填地址）<br>
     点上方橙色「面板版本」可检查并更新面板</span>
     <span class="meta-short"><a href="javascript:void(0)" onclick="openPanel(event)" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">MetaCubeXD</a>（内置，打开即连）<br>
     点「面板版本」可检查更新</span>
@@ -2225,16 +2250,12 @@ async function api(path, method, payload){
   return d;
 }
 
-/* ── 打开内置面板（高亮文字入口，新窗口） ───────── */
-function openPanel(ev){
-  // iframe 里 window.open 可能被拦：弹窗被挡时退化为当前页跳转，至少能进面板
-  var w = null;
-  try{ w = window.open(PANEL_URL, '_blank', 'noopener'); }catch(e){ w = null; }
-  if(!w){ location.href = PANEL_URL; return; }
-  if(ev && ev.target && ev.target.style){
-    var el = ev.target, old = el.style.opacity;
-    el.style.opacity = '.55'; setTimeout(function(){ el.style.opacity = old; }, 250);
-  }
+/* ── 打开内置面板（高亮文字入口，当前窗口） ─────────
+   1.2.3 的弹出式新窗口在 fnOS 桌面容器里会出现「容器内 + 新窗口」
+   两份面板；这里直接替换当前页，浏览器与容器内都只留一份。面板里的「← 状态页」
+   浮钮同样在当前窗跳回 :9092/，二者来回不叠加窗口。 */
+function openPanel(){
+  location.href = PANEL_URL;
 }
 
 /* ── 三个可点击操作 ─────────────────────────────── */

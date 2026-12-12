@@ -561,6 +561,18 @@ def panel_tests(rep, S, gh, data):
         rep.check("重写后不含失效端口", "h:9999" not in body, "无旧端口", body[-140:])
         rep.check("重写后保留原配置对象", "__METACUBEXD_CONFIG__" in body,
                   "config 仍在", body[:80])
+        # 浮钮外观命门（装机反馈「太复古」后重做）：必须跟随面板 DaisyUI 主题变量，
+        # 不得退回写死的半透明灰；有返回图标与 hover 过渡才算现代。
+        rep.check("浮钮跟随面板主题变量（非写死灰）",
+                  "--color-base-200" in S.PANEL_HOME_JS
+                  and "--color-base-content" in S.PANEL_HOME_JS
+                  and "--color-primary" in S.PANEL_HOME_JS
+                  and "rgba(127,127,127" not in S.PANEL_HOME_JS
+                  and "color:inherit" not in S.PANEL_HOME_JS,
+                  "用 DaisyUI 变量、无写死灰/inherit", "")
+        rep.check("浮钮带返回图标与 hover 过渡",
+                  "<svg" in S.PANEL_HOME_JS and ":hover" in S.PANEL_HOME_JS
+                  and "transition:" in S.PANEL_HOME_JS, "svg + :hover + transition", "")
         # 面板还没装（无 config.js）：安全跳过、不抛异常
         os.remove(cfgjs)
         c4, m4 = S.ensure_panel_home_button()
@@ -1084,8 +1096,13 @@ def test_http(rep, tmp):
 
         # 面板统一网关：入口是打开 /ui，红字直接给面板名（装机反馈：不要「打开控制面板」泛指）
         rep.check("页面有 MetaCubeXD 文字链接（高亮，非大按钮）",
-              "openPanel(event)" in page and ">MetaCubeXD</a>" in page
-              and 'id="openPanel"' not in page and "打开控制面板" not in page)
+                  "openPanel(event)" in page and ">MetaCubeXD</a>" in page
+                  and 'id="openPanel"' not in page and "打开控制面板" not in page)
+        rep.check("面板入口在当前窗口打开（fnOS 容器里不多开一份）",
+                  "function openPanel(){" in page
+                  and "location.href = PANEL_URL;" in page
+                  and "window.open" not in page,
+                  "location.href=PANEL_URL，无 window.open", "")
         rep.check("面板地址指向内核 /ui", "/ui/" in page, "含 /ui/", "")
         rep.check("面板 URL 用当前主机名", "location.hostname" in page,
                   "用 location.hostname 拼面板地址", "")
