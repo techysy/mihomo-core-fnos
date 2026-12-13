@@ -22,6 +22,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -514,7 +515,9 @@ def panel_tests(rep, S, gh, data):
         seed = os.path.join(S.APP_DIR, "panel-dist")
         os.makedirs(seed, exist_ok=True)
         with open(os.path.join(seed, "index.html"), "w", encoding="utf-8") as f:
-            f.write("<!doctype html><title>seeded</title>")
+            f.write('<!doctype html><script src="config.js" onerror=""></script><title>seeded</title>')
+        with open(os.path.join(seed, "sw.js"), "w", encoding="utf-8") as f:
+            f.write('t([{url:`./`,revision:`00000000000000000000000000000000`}])')
         with open(os.path.join(seed, "config.js"), "w", encoding="utf-8") as f:
             f.write("window.__METACUBEXD_CONFIG__ = { defaultBackendURL: '', }\n")
         with open(os.path.join(seed, ".panel-version"), "w", encoding="utf-8") as f:
@@ -530,6 +533,14 @@ def panel_tests(rep, S, gh, data):
                   S.PANEL_HOME_BEGIN in open(os.path.join(ui_dir, "config.js"),
                                              encoding="utf-8").read(),
                   "config.js 含浮钮段", "")
+        idx_html = open(os.path.join(ui_dir, "index.html"), encoding="utf-8").read()
+        sw_js = open(os.path.join(ui_dir, "sw.js"), encoding="utf-8").read()
+        rep.check("index.html 给 config.js 加版本查询串破缓存",
+                  ("config.js?v=" + S._panel_home_tag()) in idx_html,
+                  "含 config.js?v=<tag>", idx_html)
+        rep.check("sw.js 的 ./ revision 随 index.html 同步更新",
+                  "00000000000000000000000000000000" not in sw_js,
+                  "revision 已刷新", sw_js)
         shutil.rmtree(seed, ignore_errors=True)
 
         # L) 订阅刷新必须保留 external-ui（否则面板随更新丢失）
@@ -579,7 +590,10 @@ def panel_tests(rep, S, gh, data):
                   "含顶栏停靠与桌面端边距/滚动留白", "")
         rep.check("浮钮带返回图标与 hover 过渡",
                   "<svg" in S.PANEL_HOME_JS and ":hover" in S.PANEL_HOME_JS
-                  and "transition:" in S.PANEL_HOME_JS, "svg + :hover + transition", "")
+                  and "transition:" in S.PANEL_HOME_JS
+                  and "←" not in S.PANEL_HOME_JS
+                  and "z-index:55" in S.PANEL_HOME_JS,
+                  "svg + :hover + transition + 无字符箭头", "")
         # 面板还没装（无 config.js）：安全跳过、不抛异常
         os.remove(cfgjs)
         c4, m4 = S.ensure_panel_home_button()
@@ -647,45 +661,121 @@ class FakeClash(object):
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def _send(self, body, ctype="application/json", code=200):
                 self.send_response(code)
                 if body is not None:
                     self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                if body is not None:
+                if body is not None and self.command != "HEAD":
                     self.wfile.write(body)
 
+            def _read_body(self):
+                try:
+                    n = int(self.headers.get("Content-Length", 0) or 0)
+                except ValueError:
+                    n = 0
+                return self.rfile.read(n) if n > 0 else b""
+
+            def _handle_ws(self):
+                auth = self.headers.get("Authorization", "")
+                resp = (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Accept: fake-accept\r\n"
+                    "X-WS-Path: %s\r\n"
+                    "X-WS-Auth: %s\r\n"
+                    "\r\n" % (self.path, auth)
+                ).encode("latin-1")
+                self.connection.sendall(resp)
+                self.close_connection = True
+                try:
+                    data = self.connection.recv(4096)
+                    if data:
+                        self.connection.sendall(b"pong-ws:" + data)
+                except Exception:
+                    pass
+
             def do_GET(self):
-                if self.path.startswith("/version"):
+                if (self.headers.get("Upgrade") or "").lower() == "websocket":
+                    return self._handle_ws()
+                path = self.path.split("?", 1)[0]
+                if path.startswith("/version"):
                     return self._send(json.dumps({"version": "v" + outer.version}).encode())
-                if self.path.startswith("/configs"):
+                if path.startswith("/configs"):
                     return self._send(json.dumps({"mode": "rule"}).encode())
-                if self.path.startswith("/proxies"):
+                if path.startswith("/proxies"):
                     return self._send(json.dumps({"proxies": {"n1": {}}}).encode())
-                if self.path.startswith("/rules"):
+                if path.startswith("/rules"):
                     return self._send(json.dumps({"rules": [{}, {}]}).encode())
-                if self.path.startswith("/providers/proxies"):
+                if path.startswith("/providers/proxies"):
                     return self._send(json.dumps({"providers": {}}).encode())
-                if self.path.startswith("/ui"):
-                    idx = os.path.join(outer.ui_dir, "index.html")
-                    if not outer.mounted or not os.path.isfile(idx):
+                if path == "/headers-echo":
+                    payload = {
+                        "auth": self.headers.get("Authorization", ""),
+                        "accept_encoding": self.headers.get("Accept-Encoding", ""),
+                        "path": self.path,
+                    }
+                    return self._send(json.dumps(payload).encode())
+                if path == "/ui" or path.startswith("/ui/"):
+                    if not outer.mounted:
                         return self._send(b"404 page not found", "text/plain", 404)
-                    return self._send(open(idx, "rb").read(), "text/html")
+                    sub = path[len("/ui"):].lstrip("/")
+                    if not sub:
+                        sub = "index.html"
+                    fp = os.path.abspath(os.path.join(outer.ui_dir, sub))
+                    root = os.path.abspath(outer.ui_dir)
+                    if not (fp == root or fp.startswith(root + os.sep)) or not os.path.isfile(fp):
+                        return self._send(b"404 page not found", "text/plain", 404)
+                    ctype = "text/html"
+                    if fp.endswith(".js"):
+                        ctype = "application/javascript"
+                    elif fp.endswith(".css"):
+                        ctype = "text/css"
+                    return self._send(open(fp, "rb").read(), ctype)
                 return self._send(None, code=404)
 
+            def do_HEAD(self):
+                self.do_GET()
+
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+                body = self._read_body()
                 if self.path.startswith("/restart"):
                     outer.restart_calls += 1
                     outer.mounted = True      # 重启后 external-ui 生效
                     return self._send(json.dumps({"status": "ok"}).encode())
+                if self.path == "/configs?force=true":
+                    return self._send(json.dumps({"ok": True, "len": len(body)}).encode())
                 return self._send(None, code=404)
 
             def do_PUT(self):
-                self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+                body = self._read_body()
+                path = self.path.split("?", 1)[0]
+                if path == "/proxies/GLOBAL":
+                    try:
+                        d = json.loads(body.decode("utf-8"))
+                        if d.get("name") == "HK":
+                            return self._send(None, code=204)
+                    except Exception:
+                        pass
+                    return self._send(b"bad proxy body", "text/plain", 400)
                 outer.reload_calls += 1
                 return self._send(None, code=204)
+
+            def do_PATCH(self):
+                _ = self._read_body()
+                if self.path.split("?", 1)[0] == "/configs":
+                    return self._send(None, code=204)
+                return self._send(None, code=404)
+
+            def do_DELETE(self):
+                _ = self._read_body()
+                if self.path.split("?", 1)[0] == "/connections":
+                    return self._send(None, code=204)
+                return self._send(None, code=404)
 
             def log_message(self, *a):
                 pass
@@ -1093,6 +1183,11 @@ def test_http(rep, tmp):
                   and re.search(r"var HOME = .*:%d/';\s*$", home_line[0]) is not None
                   and "/ui" not in home_line[0],
                   "…':%d/';", home_line[0].strip() if home_line else "未找到")
+        rep.check("浮钮同源反代分支指向当前源根路径",
+                  "__MIHOMO_STATUS_PROXY__" in src
+                  and "location.origin" in src
+                  and "hp.indexOf('/ui')" in src,
+                  "含 __MIHOMO_STATUS_PROXY__ 与 location.origin 根路径跳转", "")
         native = re.findall(r"(?<![\w.$])(?:window\.)?(?:confirm|alert|prompt)\s*\(", page)
         rep.eq("页面不含原生 confirm/alert/prompt", native, [])
         rep.check("页面含自定义模态框", "var Modal" in page and 'id="mask"' in page)
@@ -1110,9 +1205,10 @@ def test_http(rep, tmp):
                   and "location.href = PANEL_URL;" in page
                   and "window.open" not in page,
                   "location.href=PANEL_URL，无 window.open", "")
-        rep.check("面板地址指向内核 /ui", "/ui/" in page, "含 /ui/", "")
-        rep.check("面板 URL 用当前主机名", "location.hostname" in page,
-                  "用 location.hostname 拼面板地址", "")
+        rep.check("面板地址指向同源 /ui/（不跨端口硬编码 http://...:9090）",
+                  "/ui/" in page and "ORIGIN + BASE_PATH + PANEL_PATH" in page
+                  and "'http://' + PANEL_HOST" not in page,
+                  "含 ORIGIN + BASE_PATH + PANEL_PATH 且无 http://9090 跳转", "")
         rep.eq("页面不再引用独立面板应用",
                re.findall(r"metacubexd-fnos|9091", page), [])
         rep.check("页面不再要求手填 API 地址", "填 API 地址" not in page and "copyApi" not in page)
@@ -1154,7 +1250,7 @@ def test_http(rep, tmp):
         rep.check("旧 GET 仍可用", code == 200, "200", str(code))
         rep.check("GET 带 deprecated 提示", "deprecated" in d, "含 deprecated", str(d)[:120])
 
-        # 桌面图标入口 :9092/ui/ —— 内核已挂载时 302 到面板，未挂载时回状态页并提示
+        # 桌面图标入口 :9092/ui/ —— 内核已挂载时同源反代面板与 /_api，未挂载时回状态页并提示
         code, d = req("/ui/")
         raw = d.get("__raw__", "") if isinstance(d, dict) else ""
         rep.check("/ui/ 未挂载时回落到状态页并给提示",
@@ -1164,14 +1260,18 @@ def test_http(rep, tmp):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         c.request("GET", "/ui")          # 不带斜杠也要能进
         r = c.getresponse(); r.read()
-        rep.eq("/ui（无斜杠）同样返回页面", r.status, 200)
+        rep.eq("/ui（无斜杠）未挂载时同样返回页面", r.status, 200)
         c.close()
 
-        # 内核已挂载面板时，/ui/ 必须 302 到 9090/ui/（桌面图标的主路径）
+        # 内核已挂载面板时，/ui/* 与 /_api/* 走状态页同源反代（兼容外网 HTTPS / FN Connect）
         served_ui = os.path.join(data, "ui-served")
-        os.makedirs(served_ui, exist_ok=True)
+        os.makedirs(os.path.join(served_ui, "_nuxt"), exist_ok=True)
         with open(os.path.join(served_ui, "index.html"), "w", encoding="utf-8") as f:
-            f.write("<!doctype html><title>panel</title>")
+            f.write('<!doctype html><script src="config.js"></script><title>panel</title>')
+        with open(os.path.join(served_ui, "config.js"), "w", encoding="utf-8") as f:
+            f.write("window.__METACUBEXD_CONFIG__ = {\n  defaultBackendURL: '',\n}\n")
+        with open(os.path.join(served_ui, "_nuxt", "entry.js"), "w", encoding="utf-8") as f:
+            f.write("console.log('panel-entry');")
         served_clash = FakeClash(served_ui)
         served_clash.thread.start()
         served_clash.mounted = True
@@ -1188,49 +1288,157 @@ def test_http(rep, tmp):
                     break
                 except Exception:
                     time.sleep(0.3)
+
+            def req2(method, p, body=None, headers=None):
+                r = urllib.request.Request("http://127.0.0.1:%d%s" % (port2, p),
+                                           data=body, headers=headers or {}, method=method)
+                try:
+                    with urllib.request.urlopen(r, timeout=10) as resp:
+                        return resp.status, resp.read(), dict(resp.getheaders())
+                except urllib.error.HTTPError as e:
+                    return e.code, e.read(), dict(e.headers)
+
+            # /ui（无斜杠）→ 302 到相对 ui/（保留 query）
             c = http.client.HTTPConnection("127.0.0.1", port2, timeout=15)
-            c.request("GET", "/ui/", headers={"Host": "10.0.0.9:%d" % port2})
+            c.request("GET", "/ui?utm_v=abcd1234", headers={"Host": "proxy.example.com"})
             r = c.getresponse(); r.read()
-            loc = r.getheader("Location") or ""
-            rep.eq("已挂载时 /ui/ 返回 302", r.status, 302)
-            rep.check("跳转目标是内核面板（沿用请求主机名）",
-                      loc == "http://10.0.0.9:9090/ui/" or loc.endswith(":9090/ui/"),
-                      "http://<Host>:9090/ui/", loc)
+            rep.eq("已挂载时 /ui 返回 302", r.status, 302)
+            rep.eq("/ui 跳转到相对 ui/（保留 query）", r.getheader("Location") or "", "ui/?utm_v=abcd1234")
             c.close()
-            # Host 是回环时必须改用本机 LAN IP：fnOS 桌面窗口可能把端口隧道到
-            # 访客的 127.0.0.1（metacubexd-fnos 实测踩过），照 Host 跳会把面板
-            # 指到访客自己机器的 9090，必然连不上。
-            for loop_host, label in (("localhost:%d" % port2, "localhost"),
-                                     ("127.0.0.1:%d" % port2, "127.0.0.1"),
-                                     ("[::1]:%d" % port2, "[::1]")):
-                c = http.client.HTTPConnection("127.0.0.1", port2, timeout=15)
-                c.request("GET", "/ui/", headers={"Host": loop_host})
-                r = c.getresponse(); r.read()
-                rep.eq("回环 Host（%s）改用本机 LAN IP" % label,
-                       r.getheader("Location") or "", "http://198.51.100.7:9090/ui/")
-                c.close()
-            # 非回环 IPv6 字面量：主机名要保留方括号，且不能被端口切坏
-            # （按 `:` 切分会得到 `[` —— v1.2.3 排查时发现的既有 bug）
-            c = http.client.HTTPConnection("127.0.0.1", port2, timeout=15)
-            c.request("GET", "/ui/", headers={"Host": "[2001:db8::1]:%d" % port2})
-            r = c.getresponse(); r.read()
-            rep.eq("IPv6 Host 保留方括号并去掉端口",
-                   r.getheader("Location") or "", "http://[2001:db8::1]:9090/ui/")
-            c.close()
-            c = http.client.HTTPConnection("127.0.0.1", port2, timeout=15)
-            c.request("GET", "/ui/", headers={"Host": "proxy.example.com"})
-            r = c.getresponse(); r.read()
-            rep.eq("域名 Host（无端口）原样沿用",
-                   r.getheader("Location") or "", "http://proxy.example.com:9090/ui/")
-            c.close()
+
+            # /ui/ 同源反代面板首页（不再 302 到 :9090）
+            code, body, hdrs = req2("GET", "/ui/?utm_v=abcd1234",
+                                    headers={"Host": "proxy.example.com"})
+            rep.eq("已挂载时 /ui/ 返回 200", code, 200)
+            rep.check("/ui/ 返回内核面板 HTML", b"<title>panel</title>" in body,
+                      "含 panel 标题", body[:120])
+            rep.check("/ui/ 禁止缓存", "no-store" in (hdrs.get("Cache-Control") or "").lower(),
+                      "Cache-Control: no-store", str(hdrs.get("Cache-Control")))
+
+            # /ui/config.js 动态注入同源 /_api 并保留状态页浮钮
+            code, body, hdrs = req2("GET", "/ui/config.js")
+            cfg_txt = body.decode("utf-8", "replace")
+            rep.eq("GET /ui/config.js 200", code, 200)
+            rep.check("/ui/config.js 带代理标记与浮钮",
+                      "window.__MIHOMO_STATUS_PROXY__ = true;" in cfg_txt
+                      and "__METACUBEXD_CONFIG__" in cfg_txt
+                      and "mihomo-core:home-link begin" in cfg_txt,
+                      "含代理标记 + config + 浮钮", cfg_txt[:200])
+            rep.check("/ui/config.js 注入同源 /_api 与 HTTPS 回退",
+                      "'/_api'" in cfg_txt and "protocol === 'https:'" in cfg_txt,
+                      "含 '/_api' 与 HTTPS 判断", cfg_txt[-260:])
+
+            # /ui/_nuxt/entry.js 静态资源与 SPA 回落 / 404
+            code, body, hdrs = req2("GET", "/ui/_nuxt/entry.js")
+            rep.eq("GET /ui/_nuxt/entry.js 200", code, 200)
+            rep.check("透传 JS content-type",
+                      "javascript" in (hdrs.get("Content-Type") or "").lower(),
+                      "javascript", str(hdrs.get("Content-Type")))
+            code, body, _ = req2("GET", "/ui/proxies")
+            rep.eq("SPA 无扩展名路由回落 200", code, 200)
+            rep.check("SPA 回落返回 index.html", b"<title>panel</title>" in body,
+                      "含 panel 标题", body[:80])
+            code, _b, _ = req2("GET", "/ui/missing.js")
+            rep.eq("带扩展名缺失资源返回 404", code, 404)
+
+            # 越界路径拒绝（/ui 与 /_api）
+            for bad_p in ("/ui/../secret", "/ui/%2e%2e/secret",
+                          "/_api/../secret", "/_api/%2e%2e/secret", "/_api/a\\b"):
+                code, _b, _ = req2("GET", bad_p)
+                rep.eq("拒绝越界路径 %s" % bad_p, code, 400)
+
+            # /_api/* 同源 HTTP 反代（GET/PUT/PATCH/DELETE/POST、204、头与 query 透传）
+            code, body, _ = req2("GET", "/_api/version")
+            rep.eq("GET /_api/version 200", code, 200)
+            rep.check("返回 Mihomo 版本 JSON", b"1.19.34" in body, "含 1.19.34", body[:80])
+
+            code, body, _ = req2("GET", "/_api/headers-echo?foo=bar",
+                                 headers={"Authorization": "Bearer secret-1",
+                                          "Accept-Encoding": "gzip"})
+            rep.eq("GET /_api/headers-echo 200", code, 200)
+            echo = json.loads(body.decode("utf-8"))
+            rep.eq("透传 Authorization 头", echo.get("auth"), "Bearer secret-1")
+            rep.eq("透传 query 参数", echo.get("path"), "/headers-echo?foo=bar")
+            rep.eq("强制 identity 防 gzip 错配", echo.get("accept_encoding"), "identity")
+
+            code, body, _ = req2("PUT", "/_api/proxies/GLOBAL",
+                                 body=json.dumps({"name": "HK"}).encode(),
+                                 headers={"Content-Type": "application/json"})
+            rep.eq("PUT /_api/proxies/GLOBAL 返回 204", code, 204)
+            rep.eq("204 响应体为空", body, b"")
+
+            code, _b, _ = req2("PATCH", "/_api/configs", body=b'{"mode":"rule"}',
+                               headers={"Content-Type": "application/json"})
+            rep.eq("PATCH /_api/configs 返回 204", code, 204)
+
+            code, _b, _ = req2("DELETE", "/_api/connections")
+            rep.eq("DELETE /_api/connections 返回 204", code, 204)
+
+            code, body, _ = req2("POST", "/_api/configs?force=true", body=b'{"x":1}')
+            rep.eq("POST /_api/configs?force=true 返回 200", code, 200)
+            rep.check("POST 请求体与 query 透传", json.loads(body.decode()).get("len") == 7,
+                      "len=7", body[:80])
+
+            code, _b, _ = req2("PUT", "/other", body=b"x")
+            rep.eq("非 /_api/ PUT 返回 405", code, 405)
+
+            # /_api/* WebSocket Upgrade 101 + 双向数据透传
+            ws_sock = socket.create_connection(("127.0.0.1", port2), timeout=5)
+            try:
+                ws_req = (
+                    "GET /_api/traffic?token=abc HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:%d\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    "Sec-WebSocket-Version: 13\r\n"
+                    "Authorization: Bearer ws-sec\r\n"
+                    "\r\n" % port2
+                ).encode("latin-1")
+                ws_sock.sendall(ws_req)
+                hs = b""
+                while b"\r\n\r\n" not in hs:
+                    chunk = ws_sock.recv(4096)
+                    if not chunk:
+                        break
+                    hs += chunk
+                rep.check("WebSocket 握手透传返回 101", hs.startswith(b"HTTP/1.1 101"),
+                          "HTTP/1.1 101", hs[:80])
+                rep.check("WS 路径与鉴权头透传",
+                          b"X-WS-Path: /traffic?token=abc" in hs
+                          and b"X-WS-Auth: Bearer ws-sec" in hs,
+                          "含 /traffic?token=abc 与 ws-sec", hs[:200])
+                ws_sock.sendall(b"hello-ws")
+                ws_echo = ws_sock.recv(4096)
+                rep.eq("WebSocket 双向数据透传", ws_echo, b"pong-ws:hello-ws")
+            finally:
+                ws_sock.close()
+
+            # 上游停掉后：/_api/* 返回 502 JSON，/ui/ 友好回落状态页，自身仍存活
+            served_clash.httpd.shutdown()
+            served_clash.httpd.server_close()
+            code_api_down, body_api_down, _ = req2("GET", "/_api/version")
+            rep.eq("API 上游不可达返回 502", code_api_down, 502)
+            rep.check("API 502 返回 JSON ok=false",
+                      b'"ok": false' in body_api_down.lower(),
+                      "ok=false", body_api_down[:120])
+            code_ui_down, body_ui_down, _ = req2("GET", "/ui/")
+            rep.eq("上游不可达时 /ui/ 友好回落 200 状态页", code_ui_down, 200)
+            rep.check("/ui/ 回落页含提示", "面板还没挂载" in body_ui_down.decode("utf-8", "replace"),
+                      "含「面板还没挂载」", body_ui_down[:120])
+            code_ping, _b, _ = req2("GET", "/api/health")
+            rep.eq("上游挂了状态页仍存活", code_ping, 200)
         finally:
             srv2.terminate()
             try:
                 srv2.wait(timeout=8)
             except Exception:
                 srv2.kill()
-            served_clash.httpd.shutdown()
-            served_clash.httpd.server_close()
+            try:
+                served_clash.httpd.shutdown()
+                served_clash.httpd.server_close()
+            except Exception:
+                pass
 
         # keep-alive：请求体必须读完
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)

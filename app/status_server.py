@@ -21,12 +21,16 @@
 需要重启内核，之后换文件不用 —— /ui 是 FileServer，每次请求都读盘。
 """
 import gzip
+import hashlib
+import http.client
 import http.server
 import io
 import json
 import os
 import platform
+import posixpath
 import re
+import select
 import shutil
 import socket
 import socketserver
@@ -55,7 +59,7 @@ PORT = _port_env("MIHOMO_STATUS_PORT", 9092)
 PROXY_PORT = str(_port_env("MIHOMO_PROXY_PORT", 7890))
 API_PORT = str(_port_env("MIHOMO_API_PORT", 9090))
 CLASH_API = os.environ.get("MIHOMO_CLASH_API", "http://127.0.0.1:%s" % API_PORT)
-APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.5")
+APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.6")
 # 可选：设置后所有「会改状态」的接口需要 X-Api-Key 请求头或 ?key= 查询参数
 API_KEY = os.environ.get("MIHOMO_STATUS_KEY", "").strip()
 # 跳过 `mihomo -t` 配置校验（校验本身不可用时逃生用，默认不跳过）
@@ -76,6 +80,33 @@ MAX_SUB_BYTES = 8 * 1024 * 1024
 MAX_CORE_BYTES = 64 * 1024 * 1024
 MAX_PANEL_BYTES = 32 * 1024 * 1024
 MAX_BODY_BYTES = 64 * 1024
+MAX_PROXY_BYTES = 20 * 1024 * 1024
+API_PROXY_TIMEOUT = 30
+
+PROXY_HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade",
+    "content-encoding", "content-length",
+}
+REQ_HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade",
+    "host", "content-length", "accept-encoding",
+}
+
+
+class HttpTooBig(Exception):
+    pass
+
+
+def _clash_api_parts():
+    """按当前 CLASH_API 解析 (base_url, scheme, host, port, base_path)。"""
+    base = (CLASH_API or "http://127.0.0.1:%s" % API_PORT).rstrip("/")
+    sp = urllib.parse.urlsplit(base)
+    scheme = (sp.scheme or "http").lower()
+    host = sp.hostname or "127.0.0.1"
+    port = sp.port or (443 if scheme == "https" else 80)
+    return base, scheme, host, port, sp.path.rstrip("/")
 
 
 def _default_data_dir():
@@ -914,6 +945,23 @@ def _core_alive():
     try:
         with open(os.path.join(DATA_DIR, "mihomo.pid")) as f:
             pid = int(f.read().strip())
+        if pid <= 0:
+            return False
+        if os.name == "nt":
+            # Windows 下 os.kill(pid, 0) 会发送 CTRL_C_EVENT 到共享控制台，
+            # 改用 OpenProcess + GetExitCodeProcess 只读查询存活状态。
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return False
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
         os.kill(pid, 0)
         return True
     except Exception:
@@ -1291,6 +1339,21 @@ PANEL_HOME_END = "/* mihomo-core:home-link end */"
 PANEL_HOME_JS = """%s
 ;(function () {
   var HOME = 'http://' + (location.hostname || '127.0.0.1') + ':%d/';
+  try {
+    if (window.__MIHOMO_STATUS_PROXY__ || String(location.port || '') !== '%s') {
+      var hp = location.pathname || '/';
+      var uiPos = hp.indexOf('/ui');
+      var orig = location.origin || (location.protocol + '//' + location.host);
+      HOME = orig + (uiPos >= 0 ? hp.slice(0, uiPos) : '') + '/';
+    }
+  } catch (e) {}
+  try {
+    var u = new URL(location.href);
+    if (u.searchParams.has('utm_v')) {
+      u.searchParams.delete('utm_v');
+      history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+    }
+  } catch (e) {}
   // 样式全部走面板自己的 DaisyUI v5 主题变量（--color-base-100/200、
   // --color-base-content、--color-primary）：浅色/深色/自定义主题自动贴合。
   // 桌面端（>=1024px）使用实底卡片色 + 外推安全边距避开右侧滚动条与边线，
@@ -1316,8 +1379,8 @@ PANEL_HOME_JS = """%s
     '#mihomo-core-home:hover svg{color:var(--color-primary,#605dff);transform:translateX(-2px);}',
     '#mihomo-core-home:active{transform:translateY(0);box-shadow:0 2px 6px rgba(0,0,0,.10);}',
     '#mihomo-core-home:focus-visible{outline:2px solid var(--color-primary,#605dff);outline-offset:2px;}',
-    '#mihomo-core-home svg{width:15px;height:15px;flex:0 0 auto;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round;transition:transform .18s ease,color .18s ease;}',
-    '#mihomo-core-home[data-place="header"]{top:var(--mh-top,12px);bottom:auto;right:var(--mh-right,92px);',
+    '#mihomo-core-home svg{width:16px;height:16px;flex:0 0 auto;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;transition:transform .18s ease,color .18s ease;}',
+    '#mihomo-core-home[data-place="header"]{z-index:55;top:var(--mh-top,12px);bottom:auto;right:var(--mh-right,92px);',
     'height:32px;padding:0 11px 0 9px;border-radius:8px;font-size:12.5px;gap:5px;',
     'background:var(--color-base-200,#f4f4f5);',
     'border-color:var(--sidebar-border,color-mix(in srgb,var(--color-base-content,#18181b) 14%%,transparent));',
@@ -1382,7 +1445,7 @@ PANEL_HOME_JS = """%s
     a.href = HOME;
     a.title = 'Mihomo Core 状态页（内核 / 面板更新、订阅、自定义规则）';
     a.setAttribute('aria-label', '返回 Mihomo Core 状态页');
-    a.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg><span>状态页</span>';
+    a.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg><span>状态页</span>';
     document.body.appendChild(a);
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(scheduleSync);
@@ -1398,11 +1461,38 @@ PANEL_HOME_JS = """%s
   if (document.body) mount();
   else document.addEventListener('DOMContentLoaded', mount);
 })();
-%s""" % (PANEL_HOME_BEGIN, PORT, PANEL_HOME_END)
+%s""" % (PANEL_HOME_BEGIN, PORT, API_PORT, PANEL_HOME_END)
+
+
+# 通过状态页(:9092)同源反代访问 /ui/ 时追加到 config.js 尾部：
+# 在未设置或混合内容/回环地址场景下，将 defaultBackendURL 指向同源 /_api，
+# 使外网 HTTPS（FN Connect / 反向代理）与 fnOS 桌面容器都能直连内核 API 与 WebSocket。
+PROXY_CONFIG_TAIL = r"""
+;(function () {
+  if (typeof window === 'undefined' || !window.location) return;
+  var p = window.location.pathname || '/';
+  var idx = p.indexOf('/ui');
+  var prefix = idx >= 0 ? p.slice(0, idx) : '';
+  var origin = window.location.origin || (window.location.protocol + '//' + window.location.host);
+  var apiUrl = origin + prefix + '/_api';
+  var cfg = window.__METACUBEXD_CONFIG__ = window.__METACUBEXD_CONFIG__ || {};
+  var cur = String(cfg.defaultBackendURL || '');
+  var isHttps = window.location.protocol === 'https:';
+  if (!cur || (isHttps && cur.indexOf('http://') === 0) ||
+      /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(cur)) {
+    cfg.defaultBackendURL = apiUrl;
+  }
+})();
+"""
+
+
+def _panel_home_tag():
+    """返回浮钮脚本的内容指纹，用于给 config.js / 跳转入口破缓存。"""
+    return hashlib.md5(PANEL_HOME_JS.encode("utf-8")).hexdigest()[:8]
 
 
 def ensure_panel_home_button():
-    """给面板的 config.js 补「返回状态页」浮钮（幂等；状态页端口变了会重写）。
+    """给面板的 config.js 补「返回状态页」浮钮，并给 index.html / sw.js 破缓存（幂等）。
 
     返回 (changed, message)。面板文件不在（还没装）时静默跳过——
     装配与更新流程会在文件就位后再调一次。
@@ -1416,20 +1506,60 @@ def ensure_panel_home_button():
     except Exception as e:
         return (False, "读取 config.js 失败: %s" % e)
     want = PANEL_HOME_JS
-    if want in text:
+    changed = False
+    if want not in text:
+        # 端口改过（MIHOMO_STATUS_PORT）时旧段里的地址已失效：切除后重写
+        stripped = text
+        if PANEL_HOME_BEGIN in stripped:
+            pat = re.compile(re.escape(PANEL_HOME_BEGIN) + r".*?" + re.escape(PANEL_HOME_END),
+                             re.S)
+            stripped = pat.sub("", stripped)
+            stripped = re.sub(r"\n{3,}", "\n\n", stripped)
+        new = stripped.rstrip("\n") + "\n" + want + "\n"
+        try:
+            atomic_write(cfg, new)
+        except Exception as e:
+            return (False, "写入 config.js 失败: %s" % e)
+        changed = True
+    # 内核 /ui FileServer 不发 Cache-Control: no-cache，浏览器会按 Last-Modified
+    # 长期缓存 config.js 与 index.html；给 script src 加 ?v=<tag> 并同步 sw.js
+    # 里 ./ 的 revision，确保升级后普通刷新也能立刻拿到新版浮钮。
+    tag = _panel_home_tag()
+    html_pat = re.compile(r'(<script\b[^>]*\bsrc=)(["\'])config\.js(?:\?v=[0-9a-f]+)?\2', re.I)
+    index_md5 = None
+    for name in ("index.html", "200.html", "404.html"):
+        hp = os.path.join(UI_DIR, name)
+        if not os.path.isfile(hp):
+            continue
+        try:
+            with open(hp, encoding="utf-8", errors="replace") as f:
+                htext = f.read()
+        except Exception:
+            continue
+        hnew = html_pat.sub(r'\g<1>\g<2>config.js?v=%s\g<2>' % tag, htext)
+        if hnew != htext:
+            try:
+                atomic_write(hp, hnew)
+                changed = True
+                htext = hnew
+            except Exception:
+                pass
+        if name == "index.html":
+            index_md5 = hashlib.md5(htext.encode("utf-8")).hexdigest()
+    swp = os.path.join(UI_DIR, "sw.js")
+    if index_md5 and os.path.isfile(swp):
+        try:
+            with open(swp, encoding="utf-8", errors="replace") as f:
+                sw_text = f.read()
+            sw_pat = re.compile(r'(url\s*:\s*(["\x27`])\./\2\s*,\s*revision\s*:\s*)(["\x27`])[0-9a-f]+\3')
+            sw_new = sw_pat.sub(r'\g<1>\g<3>%s\g<3>' % index_md5, sw_text)
+            if sw_new != sw_text:
+                atomic_write(swp, sw_new)
+                changed = True
+        except Exception:
+            pass
+    if not changed:
         return (False, "状态页浮钮已就位")
-    # 端口改过（MIHOMO_STATUS_PORT）时旧段里的地址已失效：切除后重写
-    stripped = text
-    if PANEL_HOME_BEGIN in stripped:
-        pat = re.compile(re.escape(PANEL_HOME_BEGIN) + r".*?" + re.escape(PANEL_HOME_END),
-                         re.S)
-        stripped = pat.sub("", stripped)
-        stripped = re.sub(r"\n{3,}", "\n\n", stripped)
-    new = stripped.rstrip("\n") + "\n" + want + "\n"
-    try:
-        atomic_write(cfg, new)
-    except Exception as e:
-        return (False, "写入 config.js 失败: %s" % e)
     return (True, "已注入面板状态页浮钮")
 
 
@@ -2076,11 +2206,11 @@ PAGE = """<!doctype html>
 <script>
 var HOST = '@@HOST@@', API_PORT = '@@API_PORT@@', PROXY_PORT = '@@PROXY_PORT@@';
 var PANEL_PATH = '@@PANEL_PATH@@';
-// 面板与 Clash API 同源同端口：内核 external-ui 直接挂在 /ui 上。
-// 主机名用「你打开状态页用的那个」，比服务端推导的局域网 IP 更可靠
-// （localhost / 域名 / IPv6 访问时服务端 IP 反而打不开）。
-var PANEL_HOST = (location.hostname || '@@HOST@@');
-var PANEL_URL = 'http://' + PANEL_HOST + ':' + API_PORT + PANEL_PATH;
+// 面板与 API 均由状态页同源反代（/ui/ 与 /_api/）：无论局域网 HTTP、
+// fnOS 桌面窗口还是外网 HTTPS（FN Connect / 反向代理）都走同一来源与协议。
+var BASE_PATH = (location.pathname || '/').replace(/\\/(?:index\\.html|ui(?:\\/.*)?)?$/, '');
+var ORIGIN = location.origin || (location.protocol + '//' + location.host);
+var PANEL_URL = ORIGIN + BASE_PATH + PANEL_PATH + '?utm_v=@@PANEL_BTN_VER@@';
 var BRAND_COLOR = '@@BRAND@@';
 var API_KEY = new URLSearchParams(location.search).get('key') || '';
 
@@ -2304,7 +2434,8 @@ async function api(path, method, payload){
     opt.headers['Content-Type'] = 'application/json';
     opt.body = JSON.stringify(payload);
   }
-  var r = await fetch(path, opt);
+  var reqUrl = (path && path.charAt(0) === '/') ? (BASE_PATH + path) : path;
+  var r = await fetch(reqUrl, opt);
   var d;
   try{ d = await r.json(); }
   catch(e){ d = {ok:false, message:'服务返回异常（HTTP ' + r.status + '）'}; }
@@ -2514,7 +2645,8 @@ def render_page(note=None):
            .replace("@@APP_VERSION@@", APP_VERSION)
            .replace("@@PROXY_PORT@@", str(PROXY_PORT))
            .replace("@@API_PORT@@", str(API_PORT))
-           .replace("@@PANEL_PATH@@", PANEL_PATH))
+           .replace("@@PANEL_PATH@@", PANEL_PATH)
+           .replace("@@PANEL_BTN_VER@@", _panel_home_tag()))
     return out
 
 
@@ -2540,11 +2672,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            for k, v in (extra or {}).items():
+            extra_hdrs = dict(extra or {})
+            if not any(k.lower() == "cache-control" for k in extra_hdrs):
+                self.send_header("Cache-Control", "no-store")
+            for k, v in extra_hdrs.items():
                 self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -2676,33 +2811,302 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._safe(lambda: tail_log(n))
         elif path in ("/", "/index.html"):
             self._send(200, render_page(), "text/html; charset=utf-8")
-        elif path.rstrip("/") == "/ui":
-            # 桌面图标入口（app/ui/config 指向 :9092/ui/）：内核已挂面板就直接过去，
-            # 还没挂上时退回状态页 —— 页面会说明「面板版本：未安装」并给一键安装，
-            # 比把用户丢给一个打不开的 9090 空白页有用。
+        elif path == "/_api" or path.startswith("/_api/"):
+            return self._handle_api()
+        elif path == "/ui":
+            # 桌面图标入口（app/ui/config 指向 :9092/ui/）：内核已挂面板时跳到 /ui/
+            # 让前端相对资源（config.js / _nuxt）落在 /ui/ 下；未挂载时退回状态页提示。
             if panel_served():
-                self._redirect_to_panel()
+                sp = urllib.parse.urlsplit(self.path)
+                loc = "ui/" + (("?" + sp.query) if sp.query else "")
+                self.send_response(302)
+                self.send_header("Location", loc)
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
             else:
                 self._send(200, render_page(note="panel_not_ready"),
                            "text/html; charset=utf-8")
+        elif path.startswith("/ui/"):
+            return self._handle_ui()
         else:
             self._send(200, render_page(), "text/html; charset=utf-8")
 
-    def _redirect_to_panel(self):
-        """跳到内核上的面板，主机名沿用请求里的（localhost / 域名 / IP 都不会跳错）。
+    @staticmethod
+    def _has_traversal(raw_subpath):
+        decoded = urllib.parse.unquote(raw_subpath or "/")
+        if "\\" in decoded:
+            return True
+        for seg in decoded.split("/"):
+            if seg == "..":
+                return True
+        return False
 
-        例外：Host 是回环地址时改用本机 LAN IP —— fnOS 桌面窗口可能把应用端口
-        隧道到访客的 127.0.0.1（metacubexd-fnos 实测踩过），照 Host 跳会把面板
-        指到访客自己机器的 9090 上，必然连不上。
-        """
-        host = _host_from_header(self.headers.get("Host"))
-        if _is_loopback_host(host):
-            host = LAN_IP
-        self.send_response(302)
-        self.send_header("Location", "http://%s:%s%s" % (_url_host(host), API_PORT, PANEL_PATH))
-        self.send_header("Content-Length", "0")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
+    def _ui_target(self, raw_path):
+        """把 /ui/* 映射到 CLASH_API/ui/*。拒绝越界（../、%2e%2e、反斜杠）。"""
+        sp = urllib.parse.urlsplit(raw_path)
+        if self._has_traversal(sp.path):
+            return None, None
+        raw_p = sp.path or "/"
+        norm = posixpath.normpath("/" + raw_p.lstrip("/"))
+        if raw_p.endswith("/") and not norm.endswith("/"):
+            norm += "/"
+        if norm == "/ui":
+            norm = "/ui/"
+        if ".." in norm.split("/") or not (norm == "/ui/" or norm.startswith("/ui/")):
+            return None, None
+        base, _, _, _, _ = _clash_api_parts()
+        url = base + norm + (("?" + sp.query) if sp.query else "")
+        return norm, url
+
+    def _api_target(self, raw_path):
+        """把 /_api/* 映射到上游 Mihomo API 路径（含 query）。拒绝越界。"""
+        sp = urllib.parse.urlsplit(raw_path)
+        if self._has_traversal(sp.path):
+            return None
+        path = sp.path or "/"
+        if path == "/_api":
+            sub = "/"
+        elif path.startswith("/_api/"):
+            sub = path[len("/_api"):]
+        else:
+            return None
+        norm = posixpath.normpath("/" + sub.lstrip("/"))
+        if sub.endswith("/") and norm != "/":
+            norm += "/"
+        if ".." in norm.split("/"):
+            return None
+        _, _, _, _, base_path = _clash_api_parts()
+        target = base_path + norm
+        if sp.query:
+            target += "?" + sp.query
+        return target
+
+    def _fetch_ui(self, url, timeout=15):
+        req = urllib.request.Request(
+            url, headers={"User-Agent": UA, "Accept": "*/*", "Accept-Encoding": "identity"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read(MAX_PROXY_BYTES + 1)
+            if len(data) > MAX_PROXY_BYTES:
+                raise HttpTooBig()
+            headers = {}
+            ctype = r.getheader("Content-Type") or "application/octet-stream"
+            for k, v in r.getheaders():
+                if k.lower() not in PROXY_HOP_BY_HOP:
+                    headers.setdefault(k, v)
+            return r.status, ctype, data, headers
+
+    def _serve_ui_config(self, url):
+        """为同源反代入口生成 config.js（保留浮钮并注入同源 /_api 后端地址）。"""
+        cfg_text = None
+        try:
+            _st, _ct, data, _hdrs = self._fetch_ui(url, timeout=8)
+            cfg_text = data.decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and panel_served():
+                cfg_text = "window.__METACUBEXD_CONFIG__ = {\n  defaultBackendURL: '',\n  githubToken: '',\n};\n"
+            else:
+                return self._send(e.code, e.read()[:65536] if e.fp else b"",
+                                  e.headers.get("Content-Type") or "text/plain; charset=utf-8")
+        except HttpTooBig:
+            return self._send(502, "upstream config.js too large", "text/plain; charset=utf-8")
+        except Exception as e:
+            _log("ui config proxy %s failed: %r" % (url, e))
+            return self._send(502, "mihomo-core UI 不可达", "text/plain; charset=utf-8")
+
+        if PANEL_HOME_BEGIN not in cfg_text:
+            cfg_text = cfg_text.rstrip("\n") + "\n" + PANEL_HOME_JS + "\n"
+        out = "window.__MIHOMO_STATUS_PROXY__ = true;\n" + cfg_text.rstrip("\n") + "\n" + PROXY_CONFIG_TAIL
+        self._send(200, out, "application/javascript; charset=utf-8", {"Cache-Control": "no-store"})
+
+    def _handle_ui(self):
+        norm, url = self._ui_target(self.path)
+        if url is None:
+            return self._send(400, "bad path", "text/plain; charset=utf-8")
+        if norm == "/ui/config.js":
+            return self._serve_ui_config(url)
+        if norm == "/ui/":
+            try:
+                status, ctype, data, headers = self._fetch_ui(url, timeout=6)
+                head = data[:256].decode("utf-8", "replace").lower()
+                if status == 200 and ("<" in head or "doctype" in head):
+                    _PANEL_SERVED_CACHE["ts"] = time.time()
+                    _PANEL_SERVED_CACHE["val"] = True
+                    headers["Cache-Control"] = "no-store"
+                    return self._send(status, data, ctype, headers)
+            except HttpTooBig:
+                return self._send(502, "upstream response too large", "text/plain; charset=utf-8")
+            except Exception:
+                pass
+            return self._send(200, render_page(note="panel_not_ready"), "text/html; charset=utf-8")
+
+        base, _, _, _, _ = _clash_api_parts()
+        try:
+            status, ctype, data, headers = self._fetch_ui(url, timeout=15)
+            if "html" in ctype.lower():
+                headers["Cache-Control"] = "no-store"
+            self._send(status, data, ctype, headers)
+        except HttpTooBig:
+            self._send(502, "upstream response too large", "text/plain; charset=utf-8")
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and "." not in posixpath.basename(norm):
+                try:
+                    status, ctype, data, headers = self._fetch_ui(base + "/ui/", timeout=6)
+                    head = data[:256].decode("utf-8", "replace").lower()
+                    if status == 200 and ("<" in head or "doctype" in head):
+                        headers["Cache-Control"] = "no-store"
+                        return self._send(status, data, ctype, headers)
+                except Exception:
+                    pass
+            self._send(e.code, e.read()[:65536] if e.fp else b"",
+                       e.headers.get("Content-Type") or "text/plain; charset=utf-8")
+        except Exception as e:
+            _log("ui proxy %s failed: %r" % (url, e))
+            self._send(502, "mihomo-core UI 不可达", "text/plain; charset=utf-8")
+
+    def _is_ws_upgrade(self):
+        upgrade = (self.headers.get("Upgrade") or "").strip().lower()
+        conn = (self.headers.get("Connection") or "").lower()
+        return self.command == "GET" and upgrade == "websocket" and "upgrade" in conn
+
+    def _handle_api(self):
+        if self._is_ws_upgrade():
+            return self._proxy_websocket()
+        return self._proxy_api()
+
+    def _proxy_api(self):
+        target = self._api_target(self.path)
+        if target is None:
+            return self._send(400, "bad path", "text/plain; charset=utf-8")
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            return self._send(400, "invalid content-length", "text/plain; charset=utf-8")
+        if length < 0 or length > MAX_PROXY_BYTES:
+            return self._send(413, "request entity too large", "text/plain; charset=utf-8")
+        body = self.rfile.read(length) if length else None
+
+        _base, scheme, host, port, _bp = _clash_api_parts()
+        fwd_headers = {"Host": "%s:%d" % (host, port), "Accept-Encoding": "identity"}
+        for k, v in self.headers.items():
+            if k.lower() not in REQ_HOP_BY_HOP:
+                fwd_headers[k] = v
+
+        conn = None
+        try:
+            cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+            conn = cls(host, port, timeout=API_PROXY_TIMEOUT)
+            conn.request(self.command, target, body=body, headers=fwd_headers)
+            resp = conn.getresponse()
+            no_body = self.command == "HEAD" or resp.status in (204, 304) or (100 <= resp.status < 200)
+            resp_body = b"" if no_body else resp.read(MAX_PROXY_BYTES + 1)
+            if len(resp_body) > MAX_PROXY_BYTES:
+                return self._send(502, "upstream response too large", "text/plain; charset=utf-8")
+
+            self.send_response(resp.status)
+            for k, v in resp.getheaders():
+                if k.lower() not in PROXY_HOP_BY_HOP:
+                    self.send_header(k, v)
+            if not no_body:
+                self.send_header("Content-Length", str(len(resp_body)))
+            self.end_headers()
+            if resp_body and self.command != "HEAD":
+                self.wfile.write(resp_body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            _log("api proxy %s %s failed: %r" % (self.command, target, e))
+            self._json({"ok": False, "message": "mihomo-core API 不可达"}, 502)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _proxy_websocket(self):
+        target = self._api_target(self.path)
+        if target is None:
+            return self._send(400, "bad path", "text/plain; charset=utf-8")
+
+        _base, scheme, host, port, _bp = _clash_api_parts()
+        if scheme == "https":
+            return self._send(502, "websocket over https upstream unsupported", "text/plain; charset=utf-8")
+
+        up = None
+        try:
+            up = socket.create_connection((host, port), timeout=API_PROXY_TIMEOUT)
+            lines = ["GET %s HTTP/1.1" % target]
+            has_host = False
+            for k, v in self.headers.items():
+                kl = k.lower()
+                if kl.startswith("proxy-"):
+                    continue
+                if kl == "host":
+                    lines.append("Host: %s:%d" % (host, port))
+                    has_host = True
+                else:
+                    lines.append("%s: %s" % (k, v))
+            if not has_host:
+                lines.append("Host: %s:%d" % (host, port))
+            req_raw = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace")
+            up.sendall(req_raw)
+
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = up.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > 65536:
+                    break
+            if b"\r\n\r\n" not in buf:
+                return self._send(502, "bad upstream websocket handshake", "text/plain; charset=utf-8")
+
+            head_end = buf.index(b"\r\n\r\n") + 4
+            head_bytes = buf[:head_end]
+            extra = buf[head_end:]
+
+            status_line = head_bytes.split(b"\r\n", 1)[0]
+            parts = status_line.split(b" ", 2)
+            is_101 = len(parts) >= 2 and parts[1] == b"101"
+
+            client_sock = self.connection
+            client_sock.sendall(head_bytes)
+            if extra:
+                client_sock.sendall(extra)
+
+            if not is_101:
+                self.close_connection = True
+                return
+
+            self.close_connection = True
+            up.settimeout(None)
+            client_sock.settimeout(None)
+            while True:
+                rlist, _, _ = select.select([client_sock, up], [], [], 300)
+                if not rlist:
+                    continue
+                for s in rlist:
+                    data = s.recv(65536)
+                    if not data:
+                        return
+                    dst = up if s is client_sock else client_sock
+                    dst.sendall(data)
+        except (BrokenPipeError, ConnectionResetError, OSError) as e:
+            _log("ws proxy %s ended: %r" % (target, e))
+            self.close_connection = True
+        finally:
+            if up is not None:
+                try:
+                    up.close()
+                except Exception:
+                    pass
+
+    def do_HEAD(self):  # noqa: N802
+        self.do_GET()
 
     def _safe(self, fn):
         try:
@@ -2713,6 +3117,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ── POST ────────────────────────────────────
     def do_POST(self):  # noqa: N802
         path, _query = _split(self.path)
+        if path == "/_api" or path.startswith("/_api/"):
+            return self._handle_api()
         # 先读完请求体：keep-alive 下不读完会让下一个请求错位
         raw, err = self._read_raw_body()
         if err:
@@ -2742,6 +3148,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_DELETE(self):  # noqa: N802
         path, _query = _split(self.path)
+        if path == "/_api" or path.startswith("/_api/"):
+            return self._handle_api()
         if path == "/api/custom_rules":
             if not self._authorized():
                 self._json({"ok": False, "message": "未授权：需要 API 密钥"}, 401)
@@ -2749,6 +3157,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._custom_rules({"action": "remove", "rule": _query.get("rule", "")})
         else:
             self._json({"ok": False, "message": "not found"}, 404)
+
+    def _dispatch_api_other(self):
+        path, _query = _split(self.path)
+        if path == "/_api" or path.startswith("/_api/"):
+            return self._handle_api()
+        self._json({"ok": False, "message": "不支持的请求方法"}, 405)
+
+    def do_PUT(self):  # noqa: N802
+        self._dispatch_api_other()
+
+    def do_PATCH(self):  # noqa: N802
+        self._dispatch_api_other()
+
+    def do_OPTIONS(self):  # noqa: N802
+        self._dispatch_api_other()
 
     # ── 自定义规则增删 ───────────────────────────
     def _custom_rules(self, payload):

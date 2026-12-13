@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.2.6] - 2026-12-13
+
+### 修复：内置 MetaCubeXD 面板支持外网 HTTPS / FN Connect 访问
+
+此前状态页 `:9092/ui/` 在面板就绪后直接 `302` 跳转到 `http://<host>:9090/ui/`，状态页底部链接与面板浮钮也硬编码了 `http://...:9090` / `http://...:9092`。通过 fnOS 外网 HTTPS（FN Connect / 反向代理）访问时，9090 端口未穿透且触发浏览器混合内容（Mixed Content）拦截，导致面板无法连接后端（与独立面板 `metacubexd-fnos` issue #1 同根因）：
+
+- **同源反代面板与控制器 API**：`status_server.py`（`:9092`）新增 `/ui/*` 与 `/_api/*` 同源反向代理（支持 `GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS` 及 `WebSocket Upgrade` 101 双向透传），透传 `Authorization` 头与 `?token=` 参数，并拦截路径穿越（`..` / `%2e%2e` / `\`）。面板未挂载或内核离线时 `/ui/` 仍回落到状态页提示，不丢给用户空白页或 502。
+- **动态 `/ui/config.js` 注入**：经 `:9092/ui/` 反代加载面板时，自动将 `defaultBackendURL` 指向当前同源的 `/_api`（兼容子路径前缀与 HTTPS 防混合内容回退），局域网与外网均无需暴露或直连 9090；局域网直接访问 `http://<NAS-IP>:9090/ui/` 时仍由内核直出原 `config.js`，零额外开销。
+- **状态页与浮钮全链路同源**：状态页「MetaCubeXD」链接与面板「← 状态页」浮钮在代理入口下改为沿用当前 `origin` 与基准路径，不再硬编码 `http://` 或跨端口跳 `:9090` / `:9092`；直连 `:9090/ui/` 时浮钮仍跳回 `:9092/`。
+
+### 优化：面板「返回状态页」浮钮细节与破缓存
+
+- 浮钮返回图标改用独立 `<path>` 双线 SVG、顶栏停靠提高至 `z-index:55` 避开面板遮挡；桌面入口跳转与状态页链接附带 `?utm_v=` 版本指纹（浮钮挂载后通过 `history.replaceState` 清理），`ensure_panel_home_button()` 同步给 `index.html` / `200.html` / `404.html` 的 `config.js` 加 `?v=` 并刷新 `sw.js` 里的 `./` revision，确保升级后普通刷新即拿到新版浮钮。
+- 修复 Windows 下 `_core_alive()` 调用 `os.kill(pid, 0)` 发送控制台信号的兼容性问题，改为 `OpenProcess` + `GetExitCodeProcess` 只读查询。
+- `scripts/selftest.py` 补充 `/ui/*`、`/ui/config.js`、`/_api/*` REST 与 WebSocket 透传、破缓存及浮钮断言，全量自测 **264 项全过**。
+
 ## [1.2.5] - 2026-12-13
 
 ### 优化：面板「返回状态页」浮钮位置按屏宽分两套
