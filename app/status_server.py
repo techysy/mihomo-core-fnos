@@ -55,7 +55,7 @@ PORT = _port_env("MIHOMO_STATUS_PORT", 9092)
 PROXY_PORT = str(_port_env("MIHOMO_PROXY_PORT", 7890))
 API_PORT = str(_port_env("MIHOMO_API_PORT", 9090))
 CLASH_API = os.environ.get("MIHOMO_CLASH_API", "http://127.0.0.1:%s" % API_PORT)
-APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.4")
+APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.5")
 # 可选：设置后所有「会改状态」的接口需要 X-Api-Key 请求头或 ?key= 查询参数
 API_KEY = os.environ.get("MIHOMO_STATUS_KEY", "").strip()
 # 跳过 `mihomo -t` 配置校验（校验本身不可用时逃生用，默认不跳过）
@@ -1291,35 +1291,86 @@ PANEL_HOME_END = "/* mihomo-core:home-link end */"
 PANEL_HOME_JS = """%s
 ;(function () {
   var HOME = 'http://' + (location.hostname || '127.0.0.1') + ':%d/';
-  // 样式全部走面板自己的 DaisyUI v5 主题变量（--color-base-100/200/300、
-  // --color-base-content、--color-primary）：浅色/深色/自定义主题都自动贴合，
-  // 不再写死灰色。color-mix 处给实底 fallback，老内核 webview 忽略即退回纯色。
+  // 样式全部走面板自己的 DaisyUI v5 主题变量（--color-base-100/200、
+  // --color-base-content、--color-primary）：浅色/深色/自定义主题自动贴合。
+  // 桌面端（>=1024px）使用实底卡片色 + 外推安全边距避开右侧滚动条与边线，
+  // 窄屏 / fnOS iframe（<1024px）自动停靠进顶部标题栏，彻底避开底部导航栏与卡片角。
   var CSS = [
-    '#mihomo-core-home{position:fixed;right:16px;bottom:16px;z-index:2147483647;',
-    'display:inline-flex;align-items:center;gap:6px;padding:7px 14px 7px 11px;',
+    '#mihomo-core-home{position:fixed;right:calc(28px + env(safe-area-inset-right,0px));',
+    'bottom:calc(20px + env(safe-area-inset-bottom,0px));z-index:2147483647;',
+    'display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 14px 0 11px;',
     'border-radius:999px;font:500 13px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans",sans-serif;',
-    'letter-spacing:.2px;text-decoration:none;white-space:nowrap;',
+    'letter-spacing:.2px;text-decoration:none;white-space:nowrap;cursor:pointer;',
     'color:var(--color-base-content,#18181b);',
-    'background:var(--color-base-200,#f6f7f9);',
-    'background:color-mix(in srgb,var(--color-base-200,#f6f7f9) 92%%,transparent);',
+    'background:var(--color-base-100,#ffffff);',
     'border:1px solid rgba(128,128,128,.22);',
-    'border-color:color-mix(in srgb,var(--color-base-content,#18181b) 14%%,transparent);',
-    'box-shadow:0 1px 3px rgba(0,0,0,.10),0 1px 2px rgba(0,0,0,.06);',
-    'backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);cursor:pointer;',
+    'border-color:color-mix(in srgb,var(--color-base-content,#18181b) 16%%,transparent);',
+    'box-shadow:0 4px 16px rgba(0,0,0,.12),0 1px 3px rgba(0,0,0,.08);',
     'transition:transform .18s ease,box-shadow .18s ease,background-color .18s ease,border-color .18s ease,color .18s ease;}',
-    '#mihomo-core-home:hover{color:var(--color-primary,#605dff);',
-    'border-color:color-mix(in srgb,var(--color-primary,#605dff) 50%%,transparent);',
-    'background:var(--color-base-100,#fff);',
-    'background:color-mix(in srgb,var(--color-base-100,#fff) 95%%,transparent);',
+    '#mihomo-core-home:hover{',
+    'background:var(--color-base-200,#f4f4f5);',
+    'background:color-mix(in srgb,var(--color-primary,#605dff) 10%%,var(--color-base-200,#f4f4f5));',
+    'border-color:color-mix(in srgb,var(--color-primary,#605dff) 52%%,transparent);',
     'transform:translateY(-1px);',
-    'box-shadow:0 4px 14px rgba(0,0,0,.16),0 2px 5px rgba(0,0,0,.08);}',
-    '#mihomo-core-home:active{transform:translateY(0);box-shadow:0 1px 3px rgba(0,0,0,.10);}',
+    'box-shadow:0 6px 20px rgba(0,0,0,.16),0 2px 6px rgba(0,0,0,.08);}',
+    '#mihomo-core-home:hover svg{color:var(--color-primary,#605dff);transform:translateX(-2px);}',
+    '#mihomo-core-home:active{transform:translateY(0);box-shadow:0 2px 6px rgba(0,0,0,.10);}',
     '#mihomo-core-home:focus-visible{outline:2px solid var(--color-primary,#605dff);outline-offset:2px;}',
-    '#mihomo-core-home svg{width:15px;height:15px;flex:0 0 auto;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round;}',
-    '@media (prefers-reduced-motion:reduce){#mihomo-core-home{transition:none;}}'
+    '#mihomo-core-home svg{width:15px;height:15px;flex:0 0 auto;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round;transition:transform .18s ease,color .18s ease;}',
+    '#mihomo-core-home[data-place="header"]{top:var(--mh-top,12px);bottom:auto;right:var(--mh-right,92px);',
+    'height:32px;padding:0 11px 0 9px;border-radius:8px;font-size:12.5px;gap:5px;',
+    'background:var(--color-base-200,#f4f4f5);',
+    'border-color:var(--sidebar-border,color-mix(in srgb,var(--color-base-content,#18181b) 14%%,transparent));',
+    'box-shadow:none;}',
+    '#mihomo-core-home[data-place="header"]:hover{transform:none;box-shadow:none;',
+    'background:var(--color-base-100,#ffffff);',
+    'border-color:color-mix(in srgb,var(--color-primary,#605dff) 48%%,transparent);}',
+    '#mihomo-core-home[data-compact="1"]{width:32px;padding:0;justify-content:center;}',
+    '#mihomo-core-home[data-compact="1"] span{display:none;}',
+    '@media (min-width:1024px){',
+    '.drawer-content > .flex-1 > .flex-1 > .overflow-y-auto,',
+    '.drawer-content > .flex-1 > .flex-1 > * > .overflow-y-auto{padding-bottom:68px;}}',
+    '@media (prefers-reduced-motion:reduce){#mihomo-core-home,#mihomo-core-home svg{transition:none;}}'
   ].join('');
+  var rafId = 0, ro = null, roTarget = null;
+  function syncPlace() {
+    rafId = 0;
+    var a = document.getElementById('mihomo-core-home');
+    if (!a) return;
+    var hdr = document.querySelector('.drawer-content > header');
+    var hr = hdr ? hdr.getBoundingClientRect() : null;
+    if (hr && hr.height > 0) {
+      var ml = hdr.querySelector('.ml-auto');
+      if (ro && ml && ml !== roTarget) {
+        try {
+          if (roTarget) ro.unobserve(roTarget);
+          ro.observe(ml);
+          roTarget = ml;
+        } catch (e) {}
+      }
+      var mr = ml ? ml.getBoundingClientRect() : null;
+      var logo = hdr.querySelector('.min-w-0');
+      var lr = logo ? logo.getBoundingClientRect() : null;
+      var rightPx = mr ? Math.max(8, Math.round(window.innerWidth - mr.left + 8)) : 92;
+      var topPx = Math.round(hr.top + (hr.height - 32) / 2);
+      var avail = (mr && lr) ? (mr.left - lr.right - 16) : 200;
+      a.setAttribute('data-place', 'header');
+      a.style.setProperty('--mh-top', topPx + 'px');
+      a.style.setProperty('--mh-right', rightPx + 'px');
+      if (avail < 96) a.setAttribute('data-compact', '1');
+      else a.removeAttribute('data-compact');
+    } else {
+      a.removeAttribute('data-place');
+      a.removeAttribute('data-compact');
+    }
+  }
+  function scheduleSync() {
+    if (!rafId && typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(syncPlace);
+    }
+  }
   function mount() {
-    if (document.getElementById('mihomo-core-home')) return;
+    if (document.getElementById('mihomo-core-home')) { syncPlace(); return; }
     if (!document.getElementById('mihomo-core-home-style')) {
       var st = document.createElement('style');
       st.id = 'mihomo-core-home-style';
@@ -1330,8 +1381,19 @@ PANEL_HOME_JS = """%s
     a.id = 'mihomo-core-home';
     a.href = HOME;
     a.title = 'Mihomo Core 状态页（内核 / 面板更新、订阅、自定义规则）';
+    a.setAttribute('aria-label', '返回 Mihomo Core 状态页');
     a.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg><span>状态页</span>';
     document.body.appendChild(a);
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(scheduleSync);
+      ro.observe(document.documentElement);
+    }
+    syncPlace();
+    setTimeout(syncPlace, 250);
+    setTimeout(syncPlace, 1000);
+    window.addEventListener('resize', scheduleSync);
+    window.addEventListener('hashchange', scheduleSync);
+    window.addEventListener('popstate', scheduleSync);
   }
   if (document.body) mount();
   else document.addEventListener('DOMContentLoaded', mount);

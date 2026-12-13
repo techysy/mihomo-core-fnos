@@ -564,12 +564,19 @@ def panel_tests(rep, S, gh, data):
         # 浮钮外观命门（装机反馈「太复古」后重做）：必须跟随面板 DaisyUI 主题变量，
         # 不得退回写死的半透明灰；有返回图标与 hover 过渡才算现代。
         rep.check("浮钮跟随面板主题变量（非写死灰）",
-                  "--color-base-200" in S.PANEL_HOME_JS
+                  "--color-base-100" in S.PANEL_HOME_JS
+                  and "--color-base-200" in S.PANEL_HOME_JS
                   and "--color-base-content" in S.PANEL_HOME_JS
                   and "--color-primary" in S.PANEL_HOME_JS
                   and "rgba(127,127,127" not in S.PANEL_HOME_JS
                   and "color:inherit" not in S.PANEL_HOME_JS,
                   "用 DaisyUI 变量、无写死灰/inherit", "")
+        rep.check("浮钮窄屏停靠顶栏且桌面端避开滚动条/边线",
+                  'data-place="header"' in S.PANEL_HOME_JS
+                  and ".drawer-content > header" in S.PANEL_HOME_JS
+                  and "28px" in S.PANEL_HOME_JS
+                  and "padding-bottom:68px" in S.PANEL_HOME_JS,
+                  "含顶栏停靠与桌面端边距/滚动留白", "")
         rep.check("浮钮带返回图标与 hover 过渡",
                   "<svg" in S.PANEL_HOME_JS and ":hover" in S.PANEL_HOME_JS
                   and "transition:" in S.PANEL_HOME_JS, "svg + :hover + transition", "")
