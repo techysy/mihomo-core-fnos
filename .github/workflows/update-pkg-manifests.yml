@@ -45,13 +45,16 @@ jobs:
           if-no-files-found: error
 
       - name: Update Homebrew Tap (optional)
-        if: vars.HOMEBREW_TAP_REPO != '' && secrets.HOMEBREW_TAP_TOKEN != ''
         env:
           TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: |
           set -euo pipefail
+          if [ -z "${TAP_REPO:-}" ] || [ -z "${TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_REPO / HOMEBREW_TAP_TOKEN not set; skipping Homebrew tap push."
+            exit 0
+          fi
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
           mkdir -p tap-repo/Formula
           cp packaging/out/homebrew/mihomo-core.rb tap-repo/Formula/mihomo-core.rb

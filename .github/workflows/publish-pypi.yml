@@ -55,11 +55,23 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+      - name: Check PyPI publishing configuration
+        id: pypi-cfg
+        env:
+          PYPI_PUBLISH: ${{ vars.PYPI_PUBLISH }}
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ "${PYPI_PUBLISH:-}" = "true" ] || [ -n "${PYPI_API_TOKEN:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish to PyPI (Trusted Publishing or API Token)
         if: >-
           inputs.dry_run != true &&
           startsWith(github.ref, 'refs/tags/v') &&
-          (vars.PYPI_PUBLISH == 'true' || secrets.PYPI_API_TOKEN != '')
+          steps.pypi-cfg.outputs.enabled == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
