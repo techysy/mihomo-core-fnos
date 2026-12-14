@@ -12,6 +12,9 @@ permissions:
 
 jobs:
   selftest:
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -83,6 +86,7 @@ jobs:
 
       - name: 失败时保留自测输出
         if: failure()
+        shell: bash
         run: |
           echo "=== 复跑并保留工作目录 ==="
           python scripts/selftest.py -v --keep || true
