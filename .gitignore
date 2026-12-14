@@ -30,3 +30,16 @@ ICON.PNG
 ICON_256.PNG
 # app/ui/images/ 必须提交 — app/ui/config 引用 images/icon_{0}.png，
 # 缺了它桌面窗口图标是破图 (1.1.6 及之前整个目录被忽略导致 fpk 里没有图标)
+
+# Python / PyPI / 桌面打包产物
+build/
+dist/
+*.egg-info/
+desktop/build/
+desktop/dist/
+desktop/staging/
+desktop/mihomo*
+desktop/geoip.metadb
+desktop/geosite.dat
+desktop/panel-dist/
+packaging/out/

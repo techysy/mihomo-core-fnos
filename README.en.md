@@ -1,12 +1,13 @@
-# Mihomo Core (mihomo-core-fnos)
+# Mihomo Core
 
-[![GitHub release](https://img.shields.io/github/v/release/techysy/mihomo-core-fnos?label=Latest&color=blue)](https://github.com/techysy/mihomo-core-fnos/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://github.com/techysy/mihomo-core-fnos/blob/main/LICENSE)
+[![GitHub release](https://img.shields.io/github/v/release/techysy/mihomo-core?label=Latest&color=blue)](https://github.com/techysy/mihomo-core/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/techysy/mihomo-core/tests.yml?branch=master&label=CI)](https://github.com/techysy/mihomo-core/actions/workflows/tests.yml)
+[![PyPI](https://img.shields.io/pypi/v/mihomo-core?label=PyPI&color=3776ab)](https://pypi.org/project/mihomo-core/)
+[![Docker](https://img.shields.io/badge/Docker-ghcr.io%2Ftechysy%2Fmihomo--core-blue?logo=docker)](https://github.com/techysy/mihomo-core/pkgs/container/mihomo-core)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://github.com/techysy/mihomo-core/blob/master/LICENSE)
 [![mihomo: GPLv3](https://img.shields.io/badge/mihomo-GPLv3-blueviolet.svg)](https://github.com/MetaCubeX/mihomo)
-[![fnOS](https://img.shields.io/badge/fnOS-1.1.31xx+-orange.svg)](https://developer.fnnas.com/docs/guide)
-[![Arch: x86_64](https://img.shields.io/badge/Arch-x86__64-lightgrey.svg)]()
 
-An fnOS app: **standalone mihomo proxy core** (auto-start) with the **MetaCubeXD** panel **built in**.
+Cross-platform **mihomo (Clash Meta) core manager** with a lightweight system tray, built-in **MetaCubeXD** panel (same-origin `/ui/` & `/_api/` proxy), web status page, subscription validation, and core hot-update — supporting **Windows / macOS Desktop**, **Linux Server**, **Docker**, **PyPI / Homebrew / winget**, and **fnOS (`.fpk`)**.
 
 - Mixed proxy port: `7890`
 - Clash API + built-in panel: `9090` (panel at `/ui/`)
@@ -27,13 +28,16 @@ An fnOS app: **standalone mihomo proxy core** (auto-start) with the **MetaCubeXD
 
 ## Architecture
 
-```
-┌──────────────────────── mihomo-core (this app) ────────────────────────┐
-│  mihomo core                                                           │
-│   mixed 7890 (proxy)   9090 (Clash API + built-in MetaCubeXD at /ui/)  │
-│   status page 9092 (maintenance: updates, subscription, rules)         │
-└────────────────────────────────────────────────────────────────────────┘
-```
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture.svg">
+  <img src="docs/architecture-light.svg" width="860" alt="Mihomo Core Architecture">
+</picture>
+
+</div>
+
+- **mihomo-core**: cross-platform core supervisor + web status/setup server (`:9092`), serving mixed proxy (`:7890`), Clash API & built-in MetaCubeXD (`:9090` + same-origin `/ui/` & `/_api/` proxy), plus lightweight desktop tray (Win/macOS) and standalone `mihomoctl` CLI.
 
 ## Ports
 
@@ -45,11 +49,10 @@ An fnOS app: **standalone mihomo proxy core** (auto-start) with the **MetaCubeXD
 
 ## Install
 
-1. Download `mihomo-core-x.x.x.fpk` from [Releases](https://github.com/techysy/mihomo-core-fnos/releases)
-2. Install it manually in fnOS App Center (license agreement shown)
-3. Open **Mihomo Core** on the desktop (status page), then click **Open control panel** at the bottom — the panel is served by the core itself at `http://<NAS-IP>:9090/ui/` and connects with no API address to fill in
-   (fnOS registers only one desktop icon per app, so the icon goes to the status page; the panel is one click inside it)
-4. Add your nodes/subscription — mihomo-core loads them automatically
+- **Windows / macOS Desktop (Tray)**: download `MihomoCore-Win-Setup-<ver>-x64.exe` / `MihomoCore-Win-Portable-<ver>-x64.exe` / `MihomoCore-Mac-Setup-<ver>-{arm64,x64}.dmg` from [Releases](https://github.com/techysy/mihomo-core/releases/latest), or install via `winget install techysy.MihomoCore` / `brew install techysy/tap/mihomo-core`.
+- **Docker**: `docker run -d -p 7890:7890 -p 9090:9090 -p 9092:9092 -v ~/.mihomo-core:/data ghcr.io/techysy/mihomo-core:latest`
+- **Linux Server / PyPI**: extract `MihomoCore-Server-<ver>-linux-{amd64,arm64}.tar.gz` and run `./start.sh start`, or `pipx install "mihomo-core[tray]"`.
+- **fnOS**: download `mihomo-core-<ver>-{x86,arm}.fpk` (or `-iframe-`) from [Releases](https://github.com/techysy/mihomo-core/releases) and install manually in App Center.
 
 > ⚠️ Use the **NAS LAN IP** (e.g. `192.168.31.101:9090`), not `127.0.0.1` (that's the user's own device).
 
@@ -75,12 +78,35 @@ ss -tln | grep -E ':9090|:7890|:9092'   # should output nothing
 
 > 💡 The app cleans up on uninstall; if a port is still taken it's usually leftover from manual testing, or another app owns it (`mihomoctl doctor` tells you which).
 
-## Config
+## Config & Subscription Initialization
 
-- Config file: `<data-dir>/config.yaml` (copied from the package on first start)
-- **Subscription**: enter your subscription URL in **App Center → App Settings**; it's written into the mihomo config and pulled on restart
-- After adding nodes, restart mihomo-core in App Center to apply (or trigger reload in the panel)
-- To change proxy `7890` / Clash API `9090`, edit config.yaml and restart
+- **Web Onboarding (`/setup` or `/`)**: On first launch without a subscription, opening `http://127.0.0.1:9092/` (Desktop auto-opens `/setup`) displays an inline **Initialize Subscription** guide tailored to your runtime (`Desktop 127.0.0.1`, `Docker`, `Linux Server`, `fnOS`).
+- **Modify / Switch Anytime**: Click the **Subscription** row on the status page or visit `/setup` to update or clear your subscription. Custom rules (`custom-rules.txt`) are preserved automatically, and `mihomo -t` validates before swapping `config.yaml`.
+- **fnOS App Settings**: Still supported in **App Center → App Settings** and stays in sync with `subscription_url`.
+- **Isolated Data Directory**: Windows `%APPDATA%\mihomo-core`, macOS/Linux `~/.mihomo-core`, Docker `/data`, fnOS `/volN/@appdata/mihomo-core`.
+
+## CLI & Agent Integration (`mihomoctl`)
+
+`mihomoctl` (zero third-party dependencies, Python stdlib only) is retained across all platforms for both terminal maintenance and **autonomous AI Agent / script orchestration**:
+
+| Platform | Binary / Command |
+| --- | --- |
+| PyPI / pipx / Homebrew | `mihomoctl` (or `mihomo-core ctl`) |
+| Windows Desktop | `%LOCALAPPDATA%\Programs\Mihomo Core\mihomoctl.exe` (or `MihomoCore.exe ctl`) |
+| macOS Desktop | `/Applications/MihomoCore.app/Contents/MacOS/mihomoctl` |
+| Docker / Linux Server / fnOS | `docker exec mihomo-core mihomoctl` / `./mihomoctl` |
+| Remote control | `mihomoctl --remote http://<HOST>:9092 --key <KEY> ...` |
+
+```bash
+mihomoctl doctor --json            # full diagnostics JSON
+mihomoctl status --json            # runtime snapshot JSON
+mihomoctl sub set "https://example.com/sub" "Main" --restart --json
+mihomoctl rules add openai.com     # append rule + auto hot-reload
+mihomoctl sysproxy on --json       # toggle desktop OS proxy
+mihomoctl core update --yes        # non-interactive update (exit code 4 if --yes missing)
+```
+
+Exit codes: `0` ok · `1` failed · `2` usage error · `3` unreachable · `4` needs `--yes`.
 
 ## Build from source
 

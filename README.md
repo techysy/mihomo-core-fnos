@@ -1,43 +1,50 @@
 <div align="center">
 
-# Mihomo Core（mihomo-core-fnos）
+# Mihomo Core
 
-**把 mihomo（Clash Meta）内核装进飞牛 fnOS：开机自启的局域网代理，应用设置里填订阅即可用，状态页一键热更新内核**
+**全平台 Mihomo（Clash Meta）内核管理器：轻量系统托盘 + Web 状态页 + 内置 MetaCubeXD 同源反代 + 订阅校验与内核热更新**
 
-[![Release](https://img.shields.io/github/v/release/techysy/mihomo-core-fnos?label=%E7%89%88%E6%9C%AC&color=2563eb)](https://github.com/techysy/mihomo-core-fnos/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/techysy/mihomo-core-fnos/total?label=%E4%B8%8B%E8%BD%BD&color=16a34a)](https://github.com/techysy/mihomo-core-fnos/releases)
-[![Platform](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-%E9%A3%9E%E7%89%9B%20fnOS%EF%BC%88x86%20%7C%20ARM%EF%BC%89-6b7280)](#下载)
-[![Python](https://img.shields.io/badge/Python-%E2%89%A5%203.7-3776ab?logo=python&logoColor=white)](https://www.python.org/)
+[![Release](https://img.shields.io/github/v/release/techysy/mihomo-core?label=%E7%89%88%E6%9C%AC&color=2563eb)](https://github.com/techysy/mihomo-core/releases/latest)
+[![Tests](https://img.shields.io/github/actions/workflow/status/techysy/mihomo-core/tests.yml?branch=master&label=CI)](https://github.com/techysy/mihomo-core/actions/workflows/tests.yml)
+[![Downloads](https://img.shields.io/github/downloads/techysy/mihomo-core/total?label=%E4%B8%8B%E8%BD%BD&color=16a34a)](https://github.com/techysy/mihomo-core/releases)
+[![PyPI](https://img.shields.io/pypi/v/mihomo-core?label=PyPI&color=3776ab)](https://pypi.org/project/mihomo-core/)
+[![Docker](https://img.shields.io/badge/Docker-ghcr.io%2Ftechysy%2Fmihomo--core-blue?logo=docker)](https://github.com/techysy/mihomo-core/pkgs/container/mihomo-core)
+[![Platform](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20fnOS%20%7C%20Docker-6b7280)](#下载)
 [![License](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT%20%2B%20GPLv3%EF%BC%88%E5%86%85%E6%A0%B8%EF%BC%89-f59e0b)](LICENSE)
 
-[下载](#下载) · [功能](#功能) · [快速开始](#快速开始) · [配置与订阅](#配置与订阅) · [命令行 mihomoctl](#命令行-mihomoctl) · [状态页 API](#状态页-api) · [更新日志](CHANGELOG.md) · [使用说明](docs/USER-GUIDE.md)
+[下载](#下载) · [架构](#架构) · [功能](#功能) · [快速开始](#快速开始) · [配置与订阅](#配置与订阅) · [命令行与 Agent 调用](#命令行与-agent-调用独立单元) · [状态页 API](#状态页-api) · [更新日志](CHANGELOG.md) · [使用说明](docs/USER-GUIDE.md)
 
 <img src="https://github.com/user-attachments/assets/c46ff9d2-d7df-4b34-a07f-e85866b48aaa" width="860" alt="Mihomo Core 状态页（内置 MetaCubeXD 面板入口）">
 
 </div>
 
-独立的 mihomo 内核代理服务，作为 fnOS 应用随系统自启；**MetaCubeXD 面板已内置**，由内核直接托管在 `http://<NAS-IP>:9090/ui/`，与 API 同源、打开即连，不需要再单独安装面板应用。
+全平台 mihomo 内核服务与托盘管理器：支持 **Windows / macOS 轻量桌面托盘**、**Linux 独立服务端**、**Docker 多架构容器**、**PyPI / Homebrew / winget** 以及 **飞牛 fnOS 原生 `.fpk`**。**MetaCubeXD 面板已内置**，并由状态页（`9092`）提供 `/ui/` 与 `/_api/` 同源反代，局域网 HTTP 与外网 HTTPS 打开即连。
 
 | 端口 | 用途 |
 | --- | --- |
-| `7890` | 混合代理（HTTP / SOCKS5），局域网设备的代理出口 |
+| `7890` | 混合代理（HTTP / SOCKS5），设备/局域网代理出口 |
 | `9090` | Clash API（控制端）+ 内置 MetaCubeXD 面板（`/ui/`） |
-| `9092` | 自带状态页（fnOS 桌面入口）+ 局域网 API |
+| `9092` | 状态页（订阅配置 / 规则 / 热更新）+ `/ui/` 与 `/_api/` 同源反代 |
 
 ## 下载
 
-从 [**Releases**](https://github.com/techysy/mihomo-core-fnos/releases/latest) 下载与 NAS 架构对应的 fpk：
+从 [**Releases**](https://github.com/techysy/mihomo-core/releases/latest) 下载对应平台的安装包，或通过容器 / 包管理器安装：
 
-| 平台 | 文件 | 说明 |
+| 平台 | 产物 / 命令 | 说明 |
 | --- | --- | --- |
-| 飞牛 fnOS x86（Intel / AMD） | `mihomo-core-<版本>-x86.fpk` | url 版：桌面图标在系统浏览器打开面板 |
-| 飞牛 fnOS x86（Intel / AMD） | `mihomo-core-<版本>-iframe-x86.fpk` | iframe 版：状态页嵌在 fnOS 桌面窗口里 |
-| 飞牛 fnOS ARM（aarch64） | `mihomo-core-<版本>-arm.fpk` | url 版 |
-| 飞牛 fnOS ARM（aarch64） | `mihomo-core-<版本>-iframe-arm.fpk` | iframe 版 |
+| Windows（安装版） | `MihomoCore-Win-Setup-<版本>-x64.exe` | 轻量 Python 托盘 + 开机自启 + 一键系统代理（默认仅听 `127.0.0.1`） |
+| Windows（便携版） | `MihomoCore-Win-Portable-<版本>-x64.exe` | 单文件免安装，双击进托盘 |
+| macOS（Apple Silicon） | `MihomoCore-Mac-Setup-<版本>-arm64.dmg` | M 系列芯片，轻量菜单栏托盘（ad-hoc 签名，首次需右键→打开） |
+| macOS（Intel） | `MihomoCore-Mac-Setup-<版本>-x64.dmg` | Intel Mac 轻量菜单栏托盘 |
+| Linux Standalone | `MihomoCore-Server-<版本>-linux-{amd64,arm64}.tar.gz` | 独立服务端压缩包（含 `start.sh` 与 `systemd` 示例） |
+| Docker（amd64 / arm64） | `ghcr.io/techysy/mihomo-core:latest` | 多架构容器镜像，持久化 `/data` |
+| PyPI（pipx / pip） | `pipx install "mihomo-core[tray]"` | 跨平台 CLI 与托盘，首启自动下载适配内核与面板 |
+| Homebrew（macOS / Linux） | `brew install techysy/tap/mihomo-core` | 配合 `brew services start mihomo-core` 后台常驻 |
+| winget（Windows） | `winget install techysy.MihomoCore` | 对接 Releases Windows 安装包 |
+| 飞牛 fnOS x86 | `mihomo-core-<版本>-x86.fpk` / `...-iframe-x86.fpk` | url 版 / iframe 内嵌窗口版 |
+| 飞牛 fnOS ARM | `mihomo-core-<版本>-arm.fpk` / `...-iframe-arm.fpk` | url 版 / iframe 内嵌窗口版 |
 
-> url 版与 iframe 版功能完全相同，只是桌面入口的打开方式不同，二选一安装即可。
-> 安装包内的 mihomo 内核、`geoip.metadb`、`geosite.dat` 均为构建时 MetaCubeX 上游的最新版。v1.1.2 及更早版本只有 x86 包，文件名为 `mihomo-core-<版本>.fpk` / `mihomo-core-<版本>-iframe.fpk`。
-> 原标注适用于 fnOS 1.1.31xx 及以上；`manifest` 未声明最低系统版本，应用中心不会据此拦截安装。
+> fnOS url 版与 iframe 版功能完全相同，保留 `mihomo-core` 包名与原有升级路径；桌面版默认仅监听 `127.0.0.1`（防防火墙弹窗与局域网未鉴权暴露），可在托盘菜单或状态页一键开启「系统代理」或切换「允许局域网」。
 
 ## 架构
 
@@ -50,8 +57,8 @@
 
 </div>
 
-- **mihomo-core**（本应用）：运行 mihomo 内核，提供代理（7890）、控制 API 与内置面板（9090，面板在 `/ui/`），附带状态页（9092）
-- **MetaCubeXD 面板**（内置）：随包分发的官方静态文件，由内核 `external-ui` 托管，切换节点 / 测延迟 / 看连接，无需另装应用
+- **mihomo-core**（本应用）：跨平台管理与守护 mihomo 内核，提供混合代理（`7890`）、控制 API 与内置面板（`9090`，`/ui/`），附带 Web 状态页与 `/setup` 订阅初始化页（`9092`），支持轻量桌面托盘、独立服务端、Docker 与飞牛 fnOS
+- **MetaCubeXD 面板**（内置）：随包分发静态文件，状态页 `:9092/ui/` 与 `/_api/` 提供同源反向代理，桌面托盘、局域网与外网 HTTPS 打开即连
 
 ## 功能
 
@@ -91,9 +98,40 @@
 
 ## 快速开始
 
+### 桌面端（Windows / macOS）
+
+1. 从 [Releases](https://github.com/techysy/mihomo-core/releases/latest) 下载对应安装器或便携版并运行，系统托盘出现 **Mihomo Core** 图标
+2. **首次无订阅启动会自动弹出初始化页**（`http://127.0.0.1:9092/setup`，也可右键托盘「打开状态页」进入）：在页面顶部的「初始化订阅地址」卡片填入订阅链接并保存拉取；随后右键托盘开启「系统代理」或点击「打开 MetaCubeXD 面板」切换节点
+3. 数据目录：`Windows` 为 `%APPDATA%\mihomo-core\`，`macOS` 为 `~/.mihomo-core/`；控制台 CLI `mihomoctl` 已随安装包附带（`%LOCALAPPDATA%\Programs\Mihomo Core\mihomoctl.exe` 或 `MihomoCore.app/Contents/MacOS/mihomoctl`）
+
+### Docker 容器部署
+
+```bash
+docker run -d \
+  --name mihomo-core \
+  --restart unless-stopped \
+  -p 7890:7890 -p 9090:9090 -p 9092:9092 \
+  -v ~/.mihomo-core:/data \
+  ghcr.io/techysy/mihomo-core:latest
+```
+
+启动后访问 `http://<HOST-IP>:9092/` 配置订阅或打开 `/ui/` 面板（也可使用仓库根目录的 `docker-compose.yml`）。
+
+### Linux Standalone Server / PyPI
+
+```bash
+# 方式 A：Releases 独立压缩包
+tar -xzf MihomoCore-Server-*-linux-amd64.tar.gz && cd mihomo-core-server-*
+./start.sh start
+
+# 方式 B：PyPI（含可选桌面托盘）
+pipx install "mihomo-core[tray]"
+mihomo-core            # 前台托管运行；或 mihomo-core tray 启动托盘
+```
+
 ### 飞牛 fnOS
 
-1. 从 [Releases](https://github.com/techysy/mihomo-core-fnos/releases/latest) 下载与架构对应的 fpk，在 fnOS 应用中心**手动安装**（安装时需同意许可协议）
+1. 从 [Releases](https://github.com/techysy/mihomo-core/releases/latest) 下载与架构对应的 fpk，在 fnOS 应用中心**手动安装**（安装时需同意许可协议）
 2. 应用中心 → Mihomo Core →「**应用设置**」，填写订阅名称（可留空）与订阅链接并保存；然后重启应用，或打开状态页点击「订阅」行立即拉取
 3. 打开桌面 **Mihomo Core** 图标 —— 直接进 MetaCubeXD 面板（`http://<NAS-IP>:9090/ui/`，与 API 同源，打开即连，无需填写地址）；面板右下角「**← 状态页**」浮钮回到状态页，确认「Clash API (:9090)」显示「在线」、节点数正常
    （订阅配置里带 `secret` 时，面板会提示一并填写。fnOS 每个应用只能注册一个桌面图标，v1.2.3 起这个图标给面板，状态页由面板里的浮钮进；浏览器直接访问 `http://<NAS-IP>:9092` 也能到状态页）
@@ -132,94 +170,97 @@ ss -tln | grep -E ':9090|:7890|:9092'
 
 ## 配置与订阅
 
-**订阅（应用设置）**
+**订阅初始化与后续修改**
+
+- **Web 状态页（全平台通用）**：首次未配置订阅访问 `http://<地址>:9092/` 或直接访问 `http://<地址>:9092/setup`（`/init`），页面顶部自动显示 **「首次使用 · 初始化订阅地址」** 引导卡片与当前平台接入提示；配置成功后可随时在状态页点击「订阅」行或重访 `/setup` **修改、更换链接或清除订阅**。
+- **fnOS 应用设置**：飞牛 fnOS 还可在「应用中心 → Mihomo Core → 应用设置」填入「订阅名称」与「订阅链接」，与状态页配置共用同一份 `subscription_url`（`名称|链接`），留空保存即清除订阅。
+- **修改安全保护**：更换订阅链接后，原有的 `custom-rules.txt` 自定义规则会自动保留并重新注入；新配置必须先通过 `mihomo -t` 校验才会原子替换 `config.yaml`，失败自动回滚。开启 `MIHOMO_STATUS_KEY` 后，未携带 `?key=` 时前端不会泄露或误覆盖已脱敏的链接。
 
 | 字段 | 说明 |
 | --- | --- |
 | 订阅名称 | 自定义名称（如「机场A」），显示在状态页「订阅」行；可留空 |
-| 订阅链接 | 返回 **Clash / mihomo YAML** 的订阅地址；留空保存即清除订阅 |
+| 订阅链接 | 返回 **Clash / mihomo YAML** 的订阅地址；Base64 列表/HTML 登录页会被拦截并报错 |
 
-- 保存后写入数据目录的 `subscription_url`（格式 `名称|链接`）
-- 配置了订阅时，**每次启动都会重新拉取并整份覆盖 `config.yaml`**：手工修改 `config.yaml` 会在下次启动时丢失，需要长期保留的规则请写进 `custom-rules.txt`
-- 订阅内容原样写入配置，仅做上面的端口 / `allow-lan` 改写；Base64 节点列表等非 YAML 格式不会被转换
+- 配置了订阅时，**每次启动或拉取都会重新拉取并整份覆盖 `config.yaml`**：手工修改 `config.yaml` 会在下次拉取时覆盖，需要长期保留的规则请写进 `custom-rules.txt`
+- 端口与局域网策略按平台自动适配：桌面端默认 `127.0.0.1`（防防火墙弹窗，可切换允许局域网），Docker / Linux Server / fnOS 默认 `allow-lan: true`（`0.0.0.0`）
 
-**端口**：7890 / 9090 / 9092 实际上是固定的——订阅拉取会强制改回 7890 / 9090，`cmd/main` 与状态页也按 9090 检测内核是否在线，改动 `config.yaml` 里的端口会导致状态检测失败。
-
-**自定义规则**：`<数据目录>/custom-rules.txt`，每行一条 mihomo classical 规则，例如：
+**自定义规则**：`<数据目录>/custom-rules.txt`，可在状态页点击「自定义规则」弹窗增删，或通过 CLI/API 管理，每行一条规则（走 `💬 Ai平台` 策略组），例如：
 
 ```
 DOMAIN-SUFFIX,ai
 DOMAIN-SUFFIX,example.com
 ```
 
-规则统一走名为 `💬 Ai平台` 的策略组，**订阅里必须存在同名 proxy-group**，否则配置加载失败。仓库根目录的 `custom-rules.txt` 只是示例，不会打进安装包。
+**跨平台数据目录**（卸载 / 更新镜像均保留数据）：
 
-**数据目录**（`TRIM_PKGVAR`，一般为 `/volN/@appdata/mihomo-core/`）
+- **Windows 桌面**：`%APPDATA%\mihomo-core\`
+- **macOS 桌面 / Homebrew / PyPI**：`~/.mihomo-core/`
+- **Docker**：容器内 `/data`（建议挂载 `-v ~/.mihomo-core:/data`）
+- **Linux Standalone Server**：包内 `data/` 或 `MIHOMO_DATA_DIR`
+- **飞牛 fnOS**：`TRIM_PKGVAR`（通常为 `/volN/@appdata/mihomo-core/`）
 
 ```
-/volN/@appdata/mihomo-core/
-├── config.yaml          运行配置（配置订阅后每次启动 / 手动获取都会重写）
+<DATA_DIR>/
+├── config.yaml          运行配置（校验通过后原子覆盖；失败保留原配置）
 ├── subscription_url     订阅配置（名称|链接）
 ├── custom-rules.txt     自定义规则（订阅更新不覆盖）
-├── geoip.metadb         IP 库（每次启动从安装包覆盖）
-├── geosite.dat          站点库（不存在时从安装包复制）
-├── ui/                  内置 MetaCubeXD 面板静态文件（内核 external-ui 指向这里）
-├── ui.version           已装面板版本（放在 ui 外：内核按「目录为空」决定是否自动下载）
-├── cache.db             内核缓存
-├── mihomo.log           内核、状态页与生命周期脚本日志
-└── mihomo.pid · status.pid
+├── desktop.json         桌面端偏好（allow_lan / auto_sys_proxy / port）
+├── bin/                 只读目录或冻结环境热更新后的 mihomo 二进制
+├── geoip.metadb · geosite.dat
+├── ui/ · ui.version     内置 MetaCubeXD 面板文件与版本标记
+├── cache.db · mihomo.log · mihomo.pid · status.pid
 ```
 
-卸载应用不会删除数据目录；完全清除需手动删除该目录。更多说明与常见问题见 [使用说明](docs/USER-GUIDE.md)。
+更多说明与常见问题见 [使用说明](docs/USER-GUIDE.md)。
 
-## 命令行 mihomoctl
+## 命令行与 Agent 调用（独立单元）
 
-`app/mihomoctl`（随安装包附带，仅用 Python 标准库）在 NAS 终端上管理内核、订阅、规则与更新。它**不需要状态页在线**：直接复用 `status_server.py` 里的同一套逻辑（原子写盘、`mihomo -t` 校验、失败回滚），因此不会出现「状态页挂了就没法修」的情况。
+`mihomoctl` 随全平台分发包保留并提供（仅依赖 Python 标准库），**不依赖状态页在线**：本地模式下直接调用 `status_server` / `core_manager` 同一套引擎（原子写盘、`mihomo -t` 校验、失败回滚），指定 `--remote` 时走状态页 HTTP API。专为个人命令行运维与 **AI Agent / 自动化脚本调用**设计。
+
+### 各平台调用方式
+
+| 平台 | 命令入口 | 说明 |
+| --- | --- | --- |
+| PyPI / pipx | `mihomoctl …` 或 `mihomo-core ctl …` | 全局 PATH 直接可用 |
+| Windows 桌面安装版 | `"%LOCALAPPDATA%\Programs\Mihomo Core\mihomoctl.exe"`（或 `MihomoCore.exe ctl …`） | 随安装器附带原生控制台 CLI |
+| macOS 桌面 `.app` | `/Applications/MihomoCore.app/Contents/MacOS/mihomoctl` | 打包在 `.app` 内，可软链至 `/usr/local/bin/mihomoctl` |
+| Homebrew | `mihomoctl …`（或 `mihomo-core`） | Formula 自动注册到 Homebrew `bin/` |
+| Docker | `docker exec mihomo-core mihomoctl …` | 镜像内已链至 `/usr/local/bin/mihomoctl` |
+| Linux Server / fnOS | `./mihomoctl …`（或 `/volN/@appcenter/mihomo-core/mihomoctl`） | 位于安装目录根路径 |
+| 任意机器远程调度 | `mihomoctl --remote http://<HOST>:9092 --key <KEY> …` | 跨机控制 NAS / 容器 / 服务器 |
+
+### Agent 自动化调用规范
+
+- **结构化输出**：追加 `--json` 获取标准 JSON（如 `status --json`、`doctor --json`、`sub show --json`、`rules list --json`、`sysproxy status --json`）
+- **非交互确认**：涉及重启/停止/热更新的操作传入 `--yes`（否则返回退出码 `4`，不阻塞交互提示）
+- **确定性退出码**：`0` 成功 · `1` 执行失败 · `2` 参数或模式用法错误 · `3` 内核/状态页不可达 · `4` 需要 `--yes` 确认
+- **鉴权与数据目录隔离**：通过 `--key`（或环境变量 `MIHOMO_STATUS_KEY`）传递 API 密钥，通过 `--data-dir` 指定隔离目录
 
 ```bash
-# 在 NAS 上（fnOS 的 SSH 终端），进入应用目录后：
-/path/to/@appcenter/mihomo-core/mihomoctl status        # 总览
-/path/to/@appcenter/mihomo-core/mihomoctl doctor        # 体检：一次看清哪里不对
+# Agent 常用巡检与编排示例
+mihomoctl doctor --json                             # 全链路体检（端口/配置/订阅/Geo/面板/权限）
+mihomoctl status --json                             # 读取运行态、节点数、端口与平台信息
+mihomoctl sub set "https://example.com/sub" "主订阅" --restart --json
+mihomoctl rules add openai.com anthropic.com        # 幂等追加规则并自动热重载
+mihomoctl sysproxy on --json                        # 桌面端开启系统代理
+mihomoctl core update --yes                         # 非交互式内核热更新
+mihomoctl --remote http://192.168.31.101:9092 --key "$KEY" status --json
 ```
-
-> 用 `sudo -u mihomo-core` 或以应用用户执行，避免写不进数据目录。应用目录可从 `ls /vol*/@appcenter/` 找到；`cmd/main doctor` 也会转调它。
 
 | 命令 | 作用 |
 | --- | --- |
 | `status` | Clash API、内核 / 面板版本、模式、节点与规则数、订阅、平台、数据目录 |
-| `doctor` | 体检：进程 / 端口 / 配置校验 / 关键设置 / 订阅 / 规则策略组 / geo 数据 / 面板 / 磁盘与权限 / 残留临时文件 / 上游版本，每项带修复建议 |
-| `config test` | 用内核 `mihomo -t` 校验当前 `config.yaml` |
-| `config show` | 配置摘要（端口、`allow-lan`、节点 / 分组 / 规则 / provider 数量） |
-| `sub show` | 查看已配置的订阅名称与链接 |
-| `sub set <url> [名称]` | 写入订阅（校验 http/https，清洗空白）；`--restart` 立即拉取生效 |
-| `sub clear` | 清除订阅 |
-| `sub update` | 重新拉取订阅（校验通过才覆盖配置） |
-| `rules list` | 列出自定义规则 |
-| `rules add <规则>…` | 追加规则（裸域名自动补 `DOMAIN-SUFFIX,`），去重后热重载 |
-| `rules del <规则>…` | 删除规则 |
-| `rules set <规则>…` | 用给定列表覆盖全部规则 |
-| `rules file <路径\|->` | 从文件或 stdin 批量覆盖 |
-| `core check` | 只查上游最新版（含资产名与体积），不下载 |
-| `core update --yes` | 内核热更新（需 `--yes` 确认，会重启内核） |
-| `panel version` / `panel check` / `panel update --yes` | 内置面板状态 / 查上游最新版 / 安装或更新（需 `--yes`） |
-| `panel prepare` | 装配内置面板：装入随包静态文件 + 给 config.yaml 补 `external-ui`（`cmd/main` 启动前调用） |
-| `logs [行数] [--grep 正则]` | 日志尾部，可按正则过滤 |
-| `start` / `stop` / `restart` / `status-svc` | 转调 `cmd/main` 生命周期（`stop` / `restart` 需 `--yes`） |
-| `api <路径> [方法] [JSON]` | 直通 Clash API，如 `api /proxies`、`api /configs PUT '{"path":"…"}'` |
-| `version` | 版本、路径、模式与配置 |
-
-**常用选项**：`--json` 机器可读输出（适合监控采集）、`--quiet` 精简、`--yes` 确认有中断风险的操作、`--timeout 秒`、`--remote http://<NAS>:9092` 走状态页 HTTP（在别的机器上操作 NAS）、`--key` API 密钥、`--data-dir` 覆盖数据目录、`--port` 状态页端口。
-
-**退出码**：`0` 成功 · `1` 失败 · `2` 用法错误 · `3` 连不上内核 / 状态页 · `4` 需要加 `--yes`。
-
-```bash
-mihomoctl doctor --json | jq '.findings[] | select(.level=="err")'
-mihomoctl --remote http://192.168.31.101:9092 status
-mihomoctl sub set "https://example.com/sub?token=xxx" "机场A" --restart
-mihomoctl rules add openai.com anthropic.com "IP-CIDR,1.2.3.0/24,DIRECT"
-mihomoctl core update --yes
-mihomoctl logs 300 --grep "error|fatal"
-```
+| `doctor` | 体检：进程 / 端口 / 配置校验 / 关键设置 / 订阅 / 规则策略组 / geo 数据 / 面板 / 磁盘与权限 / 上游版本，每项带修复建议 |
+| `config test` / `config show` | 用内核 `mihomo -t` 校验 `config.yaml` / 输出配置摘要 |
+| `sub show` / `sub set <url> [名称]` / `sub clear` / `sub update` | 订阅查看、写入、清除与热重载拉取（支持 `--json`） |
+| `rules list` / `add` / `del` / `set` / `file` | 自定义规则管理（裸域名自动补 `DOMAIN-SUFFIX,`）并自动热重载 |
+| `sysproxy [status\|on\|off]` | 查询或切换桌面系统代理（Windows / macOS，支持 `--json`） |
+| `core check` / `core update --yes` | 查询上游最新版 / 执行内核热更新 |
+| `panel version` / `check` / `update --yes` / `prepare` | 内置 MetaCubeXD 面板查看、更新与预装 |
+| `logs [行数] [--grep 正则]` | 日志尾部查询与过滤 |
+| `start` / `stop` / `restart` / `status-svc` | 生命周期控制（依次兼容 `cmd/main`、`start.sh` 与 `/api/core/control`） |
+| `api <路径> [方法] [JSON]` | 直通 Clash API，如 `api /proxies`、`api /configs PATCH '{"mode":"global"}'` |
+| `version` | 版本、二进制路径、数据目录与架构信息 |
 
 ## 状态页 API
 
@@ -229,7 +270,11 @@ mihomoctl logs 300 --grep "error|fatal"
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/status` | 内核在线、版本、模式、节点数、规则数、订阅状态、`panel_version` / `panel_installed` / `panel_served` / `panel_path`、`custom_rules`、`arch`、`data_dir`、端口、`tasks`（各任务进度）、`auth` |
+| GET | `/` · `/setup` · `/init` | 状态页与订阅初始化 / 修改引导页 |
+| GET | `/api/status` | 内核在线、版本、模式、节点数、规则数、订阅状态、`panel_version` / `panel_installed` / `panel_served` / `panel_path`、`custom_rules`、`os`、`arch`、`install_channel`、`allow_lan`、`system_proxy_supported`、`data_dir`、端口、`tasks`、`auth` |
+| GET / POST | `/api/subscription` | 查询当前订阅（开启密钥未鉴权时脱敏 `masked: true`）/ 保存或清除订阅（`action: set \| clear`） |
+| GET / POST | `/api/system_proxy` | 查询或开关桌面系统代理（Windows / macOS） |
+| POST | `/api/core/control` | 独立托管模式启停 / 重启内核（`action: start \| stop \| restart`） |
 | GET | `/api/health` | 轻量健康检查：应用版本、内核版本、面板版本、架构、是否需要密钥 |
 | POST | `/api/update_subscription` | 拉取订阅 → 强制端口与 `allow-lan` → 注入自定义规则 → `mihomo -t` 校验 → 原子写入 → 热重载；失败保留原配置 |
 | GET | `/api/core_check` | 只查上游最新版：`{ok, current, latest, tag, arch, asset, url, size, uptodate}` |
@@ -262,29 +307,25 @@ curl -s http://<NAS-IP>:9092/api/task_status?name=subscription | jq '.state,.ste
 ## 项目结构
 
 ```
-mihomo-core-fnos/
-├── app/                          打包进 app.tgz 的应用文件
-│   ├── status_server.py          状态页 + 局域网 API（:9092）；也是 mihomoctl 的引擎
-│   ├── mihomoctl                 命令行工具（状态 / 体检 / 订阅读写 / 更新 / 规则 / 校验 / 日志）
+mihomo-core/
+├── app/                          核心后端与 fnOS app.tgz 载荷
+│   ├── status_server.py          状态页 + Web API + /ui/、/_api/ 同源反代（:9092）
+│   ├── core_manager.py           跨平台 OS/架构/路径隔离、.zip/.gz 热更新、CoreManager 与系统代理
+│   ├── mihomoctl                 零依赖命令行工具（状态 / 体检 / 订阅读写 / 更新 / 规则 / 日志）
 │   ├── ui/config                 fnOS 桌面入口（iframe / url，指向 9092）
 │   └── GPL-3.0.txt               mihomo 许可证全文
-│                                 （mihomo、geoip.metadb、geosite.dat 不入库，构建时下载）
-├── cmd/
-│   ├── main                      start / stop / status / restart / reload / doctor / cli
-│   ├── config_callback           应用设置保存 → 校验并写 subscription_url → 后台拉取生效
-│   ├── upgrade_init              升级前停止（复用 cmd/main stop，只清本应用进程）
-│   ├── uninstall_callback        卸载清理（按 PID 文件 + 本应用路径精确清理，保留数据目录）
-│   └── install_* · config_init · uninstall_init · upgrade_callback   其余钩子
-├── config/                       privilege（以 package 用户运行）· resource（数据共享目录）
-├── wizard/config                 应用设置表单（订阅名称 / 订阅链接）
-├── manifest                      fpk 清单（版本、架构、服务端口 9092）
-├── scripts/gen_icon.py           生成 fnpack 必需的 ICON.PNG / ICON_256.PNG
-├── custom-rules.txt              自定义规则示例（不打包）
-├── .gitattributes                强制 cmd / app / manifest 为 LF（CRLF 会让 NAS 报 bad interpreter）
-├── docs/                         使用说明、测试报告、可行性报告、发布流程、论坛帖
-├── .github/workflows/build-fpk.yml   在线打包（tag 触发，x86 / ARM × url / iframe）
-├── CHANGELOG.md · LICENSE
-└── README.en.md                  英文说明（未随本次改动同步）
+├── desktop/                      轻量 Python 桌面托盘（pystray + Pillow + PyInstaller）
+│   ├── tray_app.py · tray_core.py 托盘菜单、开机自启、系统代理与局域网开关
+│   ├── gen_desktop_icons.py      生成 Win .ico / macOS .icns / 托盘图标
+│   ├── installer.iss             Windows Inno Setup 安装脚本
+│   └── build.ps1 · build.sh      Windows / macOS 本地构建脚本
+├── server/                       Linux Standalone Server 启动脚本与 systemd 单元
+├── mihomo_core/                  PyPI 分发包入口（mihomo-core / mihomoctl）
+├── packaging/                    Homebrew Formula 与 winget 清单模板
+├── Dockerfile · docker-compose.yml  多架构 Docker 构建与编排
+├── cmd/ · config/ · wizard/ · manifest  飞牛 fnOS 原生生命周期与清单（保持兼容）
+├── scripts/                      selftest.py · gen_icon.py · build-pypi.py · render-pkg-manifests.py
+└── .github/workflows/            tests · build-fpk · build-desktop-{win,mac} · build-server · docker-publish · publish-pypi · update-pkg-manifests
 ```
 
 <details>
@@ -346,7 +387,7 @@ python3 scripts/selftest.py --only engine -v
 | `MIHOMO_PANEL_PROXY` | `http://127.0.0.1:<代理端口>` | 面板直连失败时的兜底代理 |
 | `MIHOMO_PANEL_DIST` | 随包 `panel-dist` | 面板静态文件来源目录（打包 / 测试用） |
 | `MIHOMO_DATA_DIR` | 由脚本位置推导 | 数据目录（`cmd/main` 传 `TRIM_PKGVAR`） |
-| `MIHOMO_APP_VERSION` | `1.2.4` | 状态页显示的应用版本 |
+| `MIHOMO_APP_VERSION` | `2.0.0` | 状态页显示的应用版本 |
 | `MIHOMO_STATUS_KEY` | 空（不鉴权） | 设置后写操作需带 `X-Api-Key` |
 | `MIHOMO_SKIP_CONFIG_TEST` | 空 | 设为 `1` 跳过 `mihomo -t` 校验（仅排障逃生用） |
 | `MIHOMO_CORE_ARCH` | 按 `platform.machine()` | 手工指定内核热更新的资产架构 |

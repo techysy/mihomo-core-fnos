@@ -25,7 +25,16 @@ manifest            text eol=lf
 # 二进制
 *.fpk               binary
 *.gz                binary
+*.zip               binary
 *.png               binary
+*.ico               binary
+*.icns              binary
+*.exe               binary
+*.dmg               binary
 *.svg               text eol=lf
 *.metadb            binary
 *.dat               binary
+*.iss               text eol=crlf
+*.ps1               text eol=crlf
+*.rb                text eol=lf
+*.toml              text eol=lf

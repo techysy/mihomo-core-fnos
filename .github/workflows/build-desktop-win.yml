@@ -1,0 +1,195 @@
+name: Build Mihomo Core desktop (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号 (留空用 tag 或 manifest)'
+        required: false
+        default: ''
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: "x64"
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(grep -E '^version[[:space:]]*=' manifest | head -1 | sed 's/.*=//;s/[[:space:]]//g')"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install desktop dependencies
+        run: python -m pip install --upgrade pip -r desktop/requirements.txt
+
+      - name: Download upstream runtime assets
+        shell: bash
+        env:
+          GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          resolve_tag() {
+            local repo="$1" tag=""
+            local -a auth=()
+            if [ -n "${GH_API_TOKEN:-}" ]; then
+              auth=(-H "Authorization: Bearer ${GH_API_TOKEN}")
+            fi
+            tag=$(curl -fsSL --retry 3 --retry-delay 2 "${auth[@]}" \
+                    "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
+                  | python -c "import sys,json; print(json.load(sys.stdin).get('tag_name') or '')" 2>/dev/null || true)
+            if [ -z "${tag}" ]; then
+              tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+                      "https://github.com/${repo}/releases/latest" 2>/dev/null | sed 's#.*/tag/##')
+            fi
+            [ -n "${tag}" ] || { echo "ERROR: failed to resolve ${repo}" >&2; return 1; }
+            printf '%s\n' "${tag}"
+          }
+          MTAG=$(resolve_tag MetaCubeX/mihomo)
+          RTAG=$(resolve_tag MetaCubeX/meta-rules-dat)
+          PTAG=$(resolve_tag MetaCubeX/metacubexd)
+
+          STAGE="desktop/staging"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/panel-dist"
+
+          curl -fL --retry 3 -o "$STAGE/mihomo.zip" \
+            "https://github.com/MetaCubeX/mihomo/releases/download/${MTAG}/mihomo-windows-amd64-${MTAG}.zip"
+          python - <<'PY'
+          import zipfile, shutil
+          with zipfile.ZipFile("desktop/staging/mihomo.zip") as zf:
+              for m in zf.infolist():
+                  if not m.is_dir() and m.filename.lower().endswith(".exe"):
+                      with zf.open(m) as fin, open("desktop/staging/mihomo.exe", "wb") as fout:
+                          shutil.copyfileobj(fin, fout)
+                      break
+          PY
+          rm -f "$STAGE/mihomo.zip"
+          "$STAGE/mihomo.exe" -v || true
+
+          curl -fL --retry 3 -o "$STAGE/geoip.metadb" \
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/${RTAG}/geoip.metadb"
+          curl -fL --retry 3 -o "$STAGE/geosite.dat" \
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/${RTAG}/geosite.dat"
+
+          curl -fL --retry 3 -o "$STAGE/panel.tgz" \
+            "https://github.com/MetaCubeX/metacubexd/releases/download/${PTAG}/compressed-dist.tgz"
+          tar -xzf "$STAGE/panel.tgz" -C "$STAGE/panel-dist"
+          if [ ! -f "$STAGE/panel-dist/index.html" ]; then
+            inner=$(find "$STAGE/panel-dist" -mindepth 1 -maxdepth 1 -type d | head -1)
+            [ -n "$inner" ] && [ -f "$inner/index.html" ]
+            mv "$inner"/* "$STAGE/panel-dist/" && rmdir "$inner"
+          fi
+          echo "${PTAG}" > "$STAGE/panel-dist/.panel-version"
+          rm -f "$STAGE/panel.tgz"
+
+      - name: Sync version & build PyInstaller bundles
+        shell: bash
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          sed -i "s/MIHOMO_APP_VERSION\", \"[0-9.]*\"/MIHOMO_APP_VERSION\", \"${VER}\"/" app/status_server.py
+          cd desktop
+          python gen_desktop_icons.py
+          COMMON=(
+            --noconfirm --clean --windowed
+            --name MihomoCore
+            --icon icon.ico
+            --paths ../app
+            --paths .
+            --hidden-import status_server
+            --hidden-import core_manager
+            --hidden-import tray_core
+            --add-data "icon.png;."
+            --add-data "icon.ico;."
+            --add-data "icon-tray-on.png;."
+            --add-data "icon-tray-off.png;."
+            --add-data "staging/mihomo.exe;."
+            --add-data "staging/geoip.metadb;."
+            --add-data "staging/geosite.dat;."
+            --add-data "staging/panel-dist;panel-dist"
+          )
+          cp ../app/mihomoctl staging/mihomoctl.py
+          pyinstaller "${COMMON[@]}" --onedir tray_app.py
+          dist/MihomoCore/MihomoCore.exe --headless-check
+          pyinstaller --noconfirm --clean --console --onefile \
+            --name mihomoctl \
+            --icon icon.ico \
+            --paths ../app \
+            --paths staging \
+            --paths . \
+            --hidden-import status_server \
+            --hidden-import core_manager \
+            --hidden-import mihomoctl \
+            ctl_entry.py
+          cp dist/mihomoctl.exe dist/MihomoCore/mihomoctl.exe
+          dist/MihomoCore/mihomoctl.exe --help >/dev/null
+          pyinstaller "${COMMON[@]}" --onefile tray_app.py
+          cp dist/MihomoCore.exe "dist/MihomoCore-Win-Portable-${VER}-x64.exe"
+
+      - name: Build Windows Setup installer (Inno Setup)
+        shell: cmd
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=%VER% /DStageDir=dist\MihomoCore /DOutputName=MihomoCore-Win-Setup-%VER%-x64 desktop\installer.iss
+
+      - name: Assemble release files
+        shell: bash
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          cp "desktop/dist/MihomoCore-Win-Setup-${VER}-x64.exe" release-files/
+          cp "desktop/dist/MihomoCore-Win-Portable-${VER}-x64.exe" release-files/
+          ( cd release-files && sha256sum *.exe > SHA256SUMS-desktop.txt )
+          cat release-files/SHA256SUMS-desktop.txt
+          ls -lh release-files/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-win-${{ github.sha }}
+          path: release-files/*
+          if-no-files-found: error
+
+      - name: Ensure release exists with title
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" \
+              --title "Mihomo Core ${{ github.ref_name }}" \
+              --notes "Release notes pending — see [CHANGELOG.md](https://github.com/techysy/mihomo-core/blob/master/CHANGELOG.md)."
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Upload Windows artifacts to Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: release-files/*
+          fail_on_unmatched_files: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

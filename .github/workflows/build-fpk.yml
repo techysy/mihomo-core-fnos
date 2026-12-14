@@ -191,7 +191,8 @@ jobs:
           python3 - <<'PY'
           import sys, pathlib
           targets = [p for p in sorted(pathlib.Path('.').glob('cmd/*'))]
-          targets += [pathlib.Path('app/mihomoctl'), pathlib.Path('app/status_server.py'),
+          targets += [pathlib.Path('app/core_manager.py'),
+                      pathlib.Path('app/mihomoctl'), pathlib.Path('app/status_server.py'),
                       pathlib.Path('manifest'), pathlib.Path('wizard/config'),
                       pathlib.Path('app/ui/config')]
           bad = [str(p) for p in targets if p.is_file() and b'\r' in p.read_bytes()]

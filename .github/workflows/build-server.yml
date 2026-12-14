@@ -1,0 +1,157 @@
+name: Build Mihomo Core standalone server
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-server:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            TAG_CORE="${TAG_VERSION%%-*}"
+            MANIFEST_VERSION="$(grep -E '^version[[:space:]]*=' manifest | head -1 | sed 's/.*=//;s/[[:space:]]//g')"
+            if [ "${TAG_CORE}" != "${MANIFEST_VERSION}" ]; then
+              echo "ERROR: tag ${GITHUB_REF_NAME} (core ${TAG_CORE}) does not match manifest version ${MANIFEST_VERSION}"
+              exit 1
+            fi
+            VER="${TAG_VERSION}"
+          else
+            VER="$(grep -E '^version[[:space:]]*=' manifest | head -1 | sed 's/.*=//;s/[[:space:]]//g')"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve upstream assets
+        id: tags
+        env:
+          GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          resolve_tag() {
+            local repo="$1" tag=""
+            local -a auth=()
+            if [ -n "${GH_API_TOKEN:-}" ]; then
+              auth=(-H "Authorization: Bearer ${GH_API_TOKEN}")
+            fi
+            tag=$(curl -fsSL --retry 3 --retry-delay 2 "${auth[@]}" \
+                    "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
+                  | python3 -c "import sys,json; print(json.load(sys.stdin).get('tag_name') or '')" 2>/dev/null || true)
+            if [ -z "${tag}" ]; then
+              tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+                      "https://github.com/${repo}/releases/latest" 2>/dev/null | sed 's#.*/tag/##')
+            fi
+            [ -n "${tag}" ] || { echo "ERROR: failed to resolve ${repo}" >&2; return 1; }
+            printf '%s\n' "${tag}"
+          }
+          echo "mihomo=$(resolve_tag MetaCubeX/mihomo)" >> "$GITHUB_OUTPUT"
+          echo "rules=$(resolve_tag MetaCubeX/meta-rules-dat)" >> "$GITHUB_OUTPUT"
+          echo "panel=$(resolve_tag MetaCubeX/metacubexd)" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble server bundle
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          STAGE="mihomo-core-server-${VER}-linux-${ARCH}"
+          rm -rf "${STAGE}" && mkdir -p "${STAGE}"
+          cp app/status_server.py app/core_manager.py app/mihomoctl app/GPL-3.0.txt "${STAGE}/"
+          cp server/start.sh server/mihomo-core.service server/README-server.md "${STAGE}/"
+          cp LICENSE "${STAGE}/"
+
+          MTAG="${{ steps.tags.outputs.mihomo }}"
+          RTAG="${{ steps.tags.outputs.rules }}"
+          PTAG="${{ steps.tags.outputs.panel }}"
+
+          curl -fL --retry 3 -o mihomo.gz \
+            "https://github.com/MetaCubeX/mihomo/releases/download/${MTAG}/mihomo-linux-${ARCH}-${MTAG}.gz"
+          gunzip -f mihomo.gz
+          mv mihomo "${STAGE}/mihomo"
+
+          curl -fL --retry 3 -o "${STAGE}/geoip.metadb" \
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/${RTAG}/geoip.metadb"
+          curl -fL --retry 3 -o "${STAGE}/geosite.dat" \
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/${RTAG}/geosite.dat"
+
+          curl -fL --retry 3 -o panel.tgz \
+            "https://github.com/MetaCubeX/metacubexd/releases/download/${PTAG}/compressed-dist.tgz"
+          mkdir -p "${STAGE}/panel-dist"
+          tar -xzf panel.tgz -C "${STAGE}/panel-dist"
+          if [ ! -f "${STAGE}/panel-dist/index.html" ]; then
+            inner=$(find "${STAGE}/panel-dist" -mindepth 1 -maxdepth 1 -type d | head -1)
+            [ -n "$inner" ] && [ -f "$inner/index.html" ]
+            mv "$inner"/* "${STAGE}/panel-dist/" && rmdir "$inner"
+          fi
+          echo "${PTAG}" > "${STAGE}/panel-dist/.panel-version"
+          rm -f panel.tgz
+
+          chmod +x "${STAGE}/mihomo" "${STAGE}/mihomoctl" "${STAGE}/status_server.py" "${STAGE}/start.sh"
+          sed -i "s/MIHOMO_APP_VERSION\", \"[0-9.]*\"/MIHOMO_APP_VERSION\", \"${VER}\"/" "${STAGE}/status_server.py"
+
+          OUT="MihomoCore-Server-${VER}-linux-${ARCH}.tar.gz"
+          tar czf "${OUT}" "${STAGE}"
+          ls -lh "${OUT}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-${{ matrix.arch }}-${{ github.sha }}
+          path: MihomoCore-Server-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: build-server
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: server-assets
+          pattern: server-*
+          merge-multiple: true
+
+      - name: Generate checksum
+        run: |
+          set -euo pipefail
+          ( cd server-assets && sha256sum MihomoCore-Server-*.tar.gz > SHA256SUMS-server.txt )
+          cat server-assets/SHA256SUMS-server.txt
+
+      - name: Ensure release exists with title
+        run: |
+          gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" \
+              --title "Mihomo Core ${{ github.ref_name }}" \
+              --notes "Release notes pending — see [CHANGELOG.md](https://github.com/techysy/mihomo-core/blob/master/CHANGELOG.md)."
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Upload server tar.gz to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            server-assets/MihomoCore-Server-*.tar.gz
+            server-assets/SHA256SUMS-server.txt
+          fail_on_unmatched_files: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

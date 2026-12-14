@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.0.0] - 2026-12-15
+
+### 全平台重构：桌面轻量托盘、Docker、Linux Server、PyPI / Homebrew / winget、订阅初始化页与 Agent CLI（兼容 fnOS 1.2.6 升级）
+
+- **仓库更名与大版本升级**：项目由 `mihomo-core-fnos` 升级更名为 `techysy/mihomo-core`，版本号从 `1.2.6` 跨代升级至 `2.0.0`（保留 fnOS `appname = mihomo-core`、`cmd/`、`app/`、`wizard/`、`config/` 与 x86/ARM（url/iframe）双变体升级链路 100% 兼容）。
+- **跨平台核心与托管能力（`app/core_manager.py`）**：
+  - 数据目录隔离：`MIHOMO_DATA_DIR` > fnOS `@appcenter/@appdata` > Windows `%APPDATA%\mihomo-core` > macOS/Linux `~/.mihomo-core`。
+  - 支持 Linux/macOS（`.gz`）与 Windows（`.zip`）内核热更新安全解压；只读安装目录 / macOS `.app` / PyInstaller 冻结环境下自动落盘至 `DATA_DIR/bin/`，替换前先停托管进程释放文件锁。
+  - 新增 `--manage-core` / `MIHOMO_MANAGE_CORE=1` 独立托管模式：自动预置 geo 数据与随包面板、无订阅时生成最小合法配置（含 `external-ui: ui` 与 `💬 Ai平台` 策略组）并守护内核进程。
+- **订阅初始化向导、后续修改与全平台提示（`app/status_server.py`）**：
+  - 新增 `/setup`（`/init`）独立路由与首页自适应 **「首次使用 · 订阅地址初始化」引导卡片**：未配置订阅时自动置顶引导填写与保存拉取；已配置后可随时通过「订阅」行或 `/setup` 修改、替换或清除，原有 `custom-rules.txt` 自动保留；启用 `MIHOMO_STATUS_KEY` 且未鉴权时自动防脱敏误覆盖。
+  - 新增 **「全平台接入与使用提示」卡片**：依据当前 `install_channel` / `os` / `arch` / `allow_lan` 动态提示代理地址（桌面 `127.0.0.1:7890` vs 服务端 `<IP>:7890`）、数据目录路径、系统代理开关及 CLI 用法。
+  - 新增 `/api/subscription`、`/api/core/control`、`/api/system_proxy` 与 `/api/shutdown` 接口，并在状态页内支持自定义规则弹窗增删。
+- **轻量 Python 桌面托盘（`desktop/`）**：基于 `pystray` + `Pillow` + PyInstaller，默认仅监听 `127.0.0.1`（`MIHOMO_ALLOW_LAN=0`），首次无订阅启动自动弹出 `/setup` 引导；支持系统浏览器打开 MetaCubeXD / 状态页、一键开关系统代理（Windows WinINET / macOS `networksetup`）、允许局域网切换、Rule/Global/Direct 模式切换、开机自启与退出时自动清理系统代理。Windows / macOS 安装包同步附带控制台 `mihomoctl` 二进制。
+- **CLI 保留与 Agent 调用强化（`app/mihomoctl` + `mihomo_core`）**：保留并扩展全平台 CLI（Windows/macOS 桌面包内置 `mihomoctl`、PyPI `mihomoctl` / `mihomo-core ctl`、Homebrew/Docker/Server/fnOS 原生命令），新增 `sysproxy [status|on|off]` 与 `sub` 的 `--json` 输出，补全文档独立 CLI / Agent 调用单元。
+- **Docker 与 Linux Standalone Server**：新增多架构 `Dockerfile` / `docker-compose.yml`（推 `ghcr.io/techysy/mihomo-core`）及 `server/start.sh` / `mihomo-core.service`（输出 `mihomo-core-server-<ver>-linux-{amd64,arm64}.tar.gz`）。
+- **包管理器与架构图**：新增 PyPI 包、Homebrew Formula 模板与 winget 清单模板及渲染工作流；同步更新 `docs/architecture-light.svg` / `docs/architecture.svg` 全平台架构图。
+- **测试**：`scripts/selftest.py` 扩展 `crossplatform` 套件，`.github/workflows/tests.yml` 覆盖 Linux（x86/ARM）、Windows、macOS 四平台矩阵。
+
 ## [1.2.6] - 2026-12-13
 
 ### 修复：内置 MetaCubeXD 面板支持外网 HTTPS / FN Connect 访问

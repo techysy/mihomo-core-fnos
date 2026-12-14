@@ -1,0 +1,201 @@
+name: Build Mihomo Core desktop (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号 (留空用 tag 或 manifest)'
+        required: false
+        default: ''
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            core_arch: arm64
+            dmg_arch: arm64
+          - runner: macos-15-intel
+            core_arch: amd64
+            dmg_arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Resolve version
+        id: ver
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(grep -E '^version[[:space:]]*=' manifest | head -1 | sed 's/.*=//;s/[[:space:]]//g')"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install desktop dependencies
+        run: python3 -m pip install --upgrade pip -r desktop/requirements.txt
+
+      - name: Download upstream runtime assets
+        env:
+          GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CORE_ARCH: ${{ matrix.core_arch }}
+        run: |
+          set -euo pipefail
+          resolve_tag() {
+            local repo="$1" tag=""
+            local -a auth=()
+            if [ -n "${GH_API_TOKEN:-}" ]; then
+              auth=(-H "Authorization: Bearer ${GH_API_TOKEN}")
+            fi
+            tag=$(curl -fsSL --retry 3 --retry-delay 2 "${auth[@]}" \
+                    "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
+                  | python3 -c "import sys,json; print(json.load(sys.stdin).get('tag_name') or '')" 2>/dev/null || true)
+            if [ -z "${tag}" ]; then
+              tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+                      "https://github.com/${repo}/releases/latest" 2>/dev/null | sed 's#.*/tag/##')
+            fi
+            [ -n "${tag}" ] || { echo "ERROR: failed to resolve ${repo}" >&2; return 1; }
+            printf '%s\n' "${tag}"
+          }
+          MTAG=$(resolve_tag MetaCubeX/mihomo)
+          RTAG=$(resolve_tag MetaCubeX/meta-rules-dat)
+          PTAG=$(resolve_tag MetaCubeX/metacubexd)
+
+          STAGE="desktop/staging"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/panel-dist"
+
+          curl -fL --retry 3 -o "$STAGE/mihomo.gz" \
+            "https://github.com/MetaCubeX/mihomo/releases/download/${MTAG}/mihomo-darwin-${CORE_ARCH}-${MTAG}.gz"
+          gunzip -f "$STAGE/mihomo.gz"
+          chmod +x "$STAGE/mihomo"
+          "$STAGE/mihomo" -v || true
+
+          curl -fL --retry 3 -o "$STAGE/geoip.metadb" \
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/${RTAG}/geoip.metadb"
+          curl -fL --retry 3 -o "$STAGE/geosite.dat" \
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/${RTAG}/geosite.dat"
+
+          curl -fL --retry 3 -o "$STAGE/panel.tgz" \
+            "https://github.com/MetaCubeX/metacubexd/releases/download/${PTAG}/compressed-dist.tgz"
+          tar -xzf "$STAGE/panel.tgz" -C "$STAGE/panel-dist"
+          if [ ! -f "$STAGE/panel-dist/index.html" ]; then
+            inner=$(find "$STAGE/panel-dist" -mindepth 1 -maxdepth 1 -type d | head -1)
+            [ -n "$inner" ] && [ -f "$inner/index.html" ]
+            mv "$inner"/* "$STAGE/panel-dist/" && rmdir "$inner"
+          fi
+          echo "${PTAG}" > "$STAGE/panel-dist/.panel-version"
+          rm -f "$STAGE/panel.tgz"
+
+      - name: Build macOS .app + ad-hoc sign + dmg
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          DMG_ARCH: ${{ matrix.dmg_arch }}
+        run: |
+          set -euo pipefail
+          sed -i '' "s/MIHOMO_APP_VERSION\", \"[0-9.]*\"/MIHOMO_APP_VERSION\", \"${VER}\"/" app/status_server.py
+          cd desktop
+          cp ../app/mihomoctl staging/mihomoctl.py
+          python3 gen_desktop_icons.py
+          pyinstaller --noconfirm --clean --windowed --onedir \
+            --name MihomoCore \
+            --icon icon.icns \
+            --osx-bundle-identifier com.techysy.mihomo-core \
+            --paths ../app \
+            --paths . \
+            --hidden-import status_server \
+            --hidden-import core_manager \
+            --hidden-import tray_core \
+            --add-data "icon.png:." \
+            --add-data "icon-template.png:." \
+            --add-data "icon-tray-on.png:." \
+            --add-data "icon-tray-off.png:." \
+            --add-data "staging/mihomo:." \
+            --add-data "staging/geoip.metadb:." \
+            --add-data "staging/geosite.dat:." \
+            --add-data "staging/panel-dist:panel-dist" \
+            tray_app.py
+
+          pyinstaller --noconfirm --clean --console --onefile \
+            --name mihomoctl \
+            --paths ../app \
+            --paths staging \
+            --paths . \
+            --hidden-import status_server \
+            --hidden-import core_manager \
+            --hidden-import mihomoctl \
+            ctl_entry.py
+
+          APP_PATH="dist/MihomoCore.app"
+          cp dist/mihomoctl "$APP_PATH/Contents/MacOS/mihomoctl"
+          chmod +x "$APP_PATH/Contents/MacOS/mihomoctl"
+          "$APP_PATH/Contents/MacOS/MihomoCore" --headless-check
+          "$APP_PATH/Contents/MacOS/mihomoctl" --help >/dev/null
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -dv "$APP_PATH" 2>&1 | grep -q "Signature=adhoc"
+
+          DMG_OUT="dist/MihomoCore-Mac-Setup-${VER}-${DMG_ARCH}.dmg"
+          rm -f "$DMG_OUT"
+          mkdir -p dist/dmg-stage
+          cp -R "$APP_PATH" dist/dmg-stage/
+          ln -s /Applications dist/dmg-stage/Applications
+          hdiutil create -volname "Mihomo Core" -srcfolder dist/dmg-stage -ov -format UDZO "$DMG_OUT"
+          rm -rf dist/dmg-stage
+          ls -lh "$DMG_OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-mac-${{ matrix.dmg_arch }}-${{ github.sha }}
+          path: desktop/dist/MihomoCore-Mac-Setup-*.dmg
+          if-no-files-found: error
+
+  release:
+    needs: build-mac
+    runs-on: macos-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files-mac
+          pattern: desktop-mac-*
+          merge-multiple: true
+
+      - name: Generate checksum
+        run: |
+          set -euo pipefail
+          ( cd release-files-mac && shasum -a 256 *.dmg > SHA256SUMS-mac.txt )
+          cat release-files-mac/SHA256SUMS-mac.txt
+
+      - name: Ensure release exists with title
+        run: |
+          gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" \
+              --title "Mihomo Core ${{ github.ref_name }}" \
+              --notes "Release notes pending — see [CHANGELOG.md](https://github.com/techysy/mihomo-core/blob/master/CHANGELOG.md)."
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Upload macOS artifacts to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: release-files-mac/*
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

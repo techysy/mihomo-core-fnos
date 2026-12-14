@@ -9,19 +9,21 @@
 3. 配置订阅（见下）或手动导入节点配置
 4. 局域网设备代理地址填 `http://<NAS-IP>:7890`
 
-## 订阅配置
+## 订阅初始化与修改（全平台适用）
 
-**入口：App Center → mihomo-core → 应用设置**
+- **状态页初始化与后续修改**：首次无订阅访问 `http://<地址>:9092/`（或直接打开 `http://<地址>:9092/setup`）时，顶部自动弹出「首次使用 · 初始化订阅地址」引导表单；配置后随时可点击状态页「订阅」行或再访 `/setup` 修改、替换或清除。
+- **桌面端快捷体验**：Windows / macOS 桌面托盘首次未配置订阅时会自动弹出 `/setup` 向导；桌面端默认监听 `127.0.0.1`（防防火墙弹窗），通过托盘一键开启「系统代理」或切换「允许局域网」。
+- **飞牛 fnOS 入口：App Center → mihomo-core → 应用设置**（与状态页配置实时同步）
 
 | 字段 | 说明 |
 |---|---|
 | 订阅名称 | 自定义名称（如 机场A），留空自动命名 |
 | 订阅链接 | 机场订阅 URL（clash 格式） |
 
-保存后应用会在**后台**拉取订阅并热重载内核（慢订阅源不会卡住保存）。状态页「订阅」行点击可手动重新获取。
+保存后应用会在后台拉取订阅并热重载内核（慢订阅源不会卡住保存）。修改订阅时原有的 `custom-rules.txt` 自定义规则自动保留。
 
 > - 订阅以**完整配置模式**生效（节点 + 规则 + 分组全按订阅内容）
-> - 每次更新订阅会自动强制 `allow-lan: true`、端口 7890 / API 9090（防止订阅默认值断开局域网代理）
+> - 每次更新订阅会自动适配当前平台网络策略（fnOS / Docker / Server 强制 `allow-lan: true`，桌面端跟随托盘设置）与端口 `7890 / 9090`
 > - **新配置先用内核 `mihomo -t` 校验，通过才替换现有配置**；校验不通过时原配置保持不变，弹窗会说明原因
 > - 首次配置后打开状态页会自动获取一次
 
@@ -78,6 +80,21 @@ mihomoctl --remote http://192.168.31.101:9092 doctor
 常用参数：`--json`（脚本 / 监控用）、`--yes`（确认会中断代理的操作）、`--timeout 秒`、`--key`（设了 API 密钥时）。
 退出码：`0` 成功 · `1` 失败 · `2` 用法错误 · `3` 连不上内核 / 状态页 · `4` 需要加 `--yes`。
 
+## Agent / 自动化 CLI 调用独立单元
+
+全平台分发产物（PyPI `mihomoctl` / `mihomo-core ctl`、Windows `Mihomo Core\mihomoctl.exe`、macOS `MihomoCore.app/Contents/MacOS/mihomoctl`、Docker `/usr/local/bin/mihomoctl`、Linux Server & fnOS `./mihomoctl`）均内置同一 CLI：
+
+```bash
+mihomoctl doctor --json
+mihomoctl status --json
+mihomoctl sub show --json
+mihomoctl sub set "https://example.com/sub" "主订阅" --restart --json
+mihomoctl rules add openai.com anthropic.com
+mihomoctl sysproxy status --json
+mihomoctl core update --yes
+mihomoctl --remote http://<HOST>:9092 --key "<API_KEY>" status --json
+```
+
 ## 状态页各项说明
 
 | 项目 | 含义 | 操作 |
@@ -121,19 +138,25 @@ mihomoctl --remote http://192.168.31.101:9092 doctor
 
 ## 数据目录
 
+按平台自动隔离数据目录（卸载或容器重建不丢失用户配置与自定义规则）：
+
+- Windows 桌面：`%APPDATA%\mihomo-core\`
+- macOS / Linux / PyPI / Homebrew：`~/.mihomo-core/`
+- Docker：`/data`
+- 飞牛 fnOS：`/volN/@appdata/mihomo-core/`
+
 ```
-/volN/@appdata/mihomo-core/
+<DATA_DIR>/
 ├── config.yaml          # 运行配置（订阅更新会重写；失败时保留上一份）
 ├── config.yaml.prev     # 热重载失败时用于回滚的上一份（正常情况会被清掉）
 ├── subscription_url     # 订阅配置（名称|链接）
 ├── custom-rules.txt     # 自定义规则（订阅更新不覆盖）
+├── desktop.json         # 桌面端托盘偏好设置
 ├── geoip.metadb         # IP 库
 ├── cache.db             # 内核缓存
 ├── mihomo.log           # 运行日志（内核、状态页、生命周期脚本）
 ├── mihomo.pid · status.pid
 └── lifecycle.lock[.d]   # 生命周期互斥锁（异常残留会自动回收）
 ```
-
-卸载应用不会删除数据目录；完全清除需手动删除该目录。
 
 卸载应用不会删除数据目录；完全清除需手动删除该目录。

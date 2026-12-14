@@ -1,0 +1,65 @@
+name: Publish PyPI package
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (build & check only, do not publish)"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify tag matches pyproject.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          echo "tag=${TAG_VERSION} pkg=${PKG_VERSION}"
+          if [ "${TAG_VERSION}" != "${PKG_VERSION}" ]; then
+            echo "ERROR: tag ${GITHUB_REF_NAME} does not match pyproject.toml version ${PKG_VERSION}"
+            exit 1
+          fi
+
+      - name: Install build & check tools
+        run: python -m pip install --upgrade pip build twine Pillow
+
+      - name: Generate desktop icons & build wheel/sdist
+        run: |
+          set -euo pipefail
+          python desktop/gen_desktop_icons.py
+          python scripts/build-pypi.py
+          python -m twine check dist/*
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish to PyPI (Trusted Publishing or API Token)
+        if: >-
+          inputs.dry_run != true &&
+          startsWith(github.ref, 'refs/tags/v') &&
+          (vars.PYPI_PUBLISH == 'true' || secrets.PYPI_API_TOKEN != '')
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}

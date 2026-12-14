@@ -486,12 +486,20 @@ def cmd_doctor(be, ui, args):
     # 3b) 关键设置（本地能读到配置全文时才判定）
     if cfg_text:
         miss = []
-        for pat, label in ((r"(?m)^mixed-port:\s*%d\s*$" % proxy_port, "mixed-port: %s" % proxy_port),
-                           (r"(?m)^allow-lan:\s*true\s*$", "allow-lan: true"),
-                           (r"(?m)^external-controller:.*%d" % api_port,
-                            "external-controller: 0.0.0.0:%s" % api_port),
-                           (r"(?m)^external-ui[ \t]*:[ \t]*['\"]?ui['\"]?\s*$",
-                            "external-ui: ui（内置面板）")):
+        if not be.local or getattr(be.local, "ALLOW_LAN", True):
+            checks = ((r"(?m)^mixed-port:\s*%d\s*$" % proxy_port, "mixed-port: %s" % proxy_port),
+                      (r"(?m)^allow-lan:\s*true\s*$", "allow-lan: true"),
+                      (r"(?m)^external-controller:.*%d" % api_port,
+                       "external-controller: 0.0.0.0:%s" % api_port),
+                      (r"(?m)^external-ui[ \t]*:[ \t]*['\"]?ui['\"]?\s*$",
+                       "external-ui: ui（内置面板）"))
+        else:
+            checks = ((r"(?m)^mixed-port:\s*%d\s*$" % proxy_port, "mixed-port: %s" % proxy_port),
+                      (r"(?m)^external-controller:.*%d" % api_port,
+                       "external-controller: 127.0.0.1:%s" % api_port),
+                      (r"(?m)^external-ui[ \t]*:[ \t]*['\"]?ui['\"]?\s*$",
+                       "external-ui: ui（内置面板）"))
+        for pat, label in checks:
             if not re.search(pat, cfg_text):
                 miss.append(label)
         if miss:
@@ -656,6 +664,15 @@ def cmd_sub(be, ui, args):
     if args.sub == "show":
         if be.local:
             name, url = be.local.read_subscription_url()
+            if args.json:
+                print(json.dumps({
+                    "ok": True,
+                    "configured": bool(url),
+                    "name": name,
+                    "url": url,
+                    "path": be.local.SUBSCRIPTION_PATH,
+                }, ensure_ascii=False, indent=2))
+                return EXIT_OK
             if not url:
                 ui.say(ui.warn("未配置订阅"))
                 return EXIT_OK
@@ -664,12 +681,20 @@ def cmd_sub(be, ui, args):
             ui.kv("文件", be.local.SUBSCRIPTION_PATH)
         else:
             d = be.status()
+            if args.json:
+                print(json.dumps({
+                    "ok": True,
+                    "configured": bool(d.get("subscription_configured")),
+                    "name": d.get("subscription_name") or "",
+                    "proxies": d.get("sub_proxies"),
+                }, ensure_ascii=False, indent=2))
+                return EXIT_OK
             if not d.get("subscription_configured"):
                 ui.say(ui.warn("未配置订阅"))
             else:
                 ui.kv("名称", d.get("subscription_name") or "(未命名)")
                 ui.kv("节点", d.get("sub_proxies"))
-            ui.say(ui.dim("（远程模式只能看状态，改订阅请在 NAS 上用本地模式或应用设置）"))
+            ui.say(ui.dim("（远程模式只能看状态，改订阅请在本地模式执行或在状态页 /setup 修改）"))
         return EXIT_OK
 
     if args.sub in ("set", "clear"):
@@ -681,6 +706,14 @@ def cmd_sub(be, ui, args):
                 os.remove(path)
             except FileNotFoundError:
                 pass
+            if args.json:
+                out = {"ok": True, "action": "clear", "path": path}
+                if args.restart:
+                    r = be.update_subscription()
+                    out["reload"] = r
+                    out["ok"] = bool(r.get("ok"))
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+                return EXIT_OK if out["ok"] else EXIT_FAIL
             ui.say(ui.ok("已清除订阅"))
             if args.restart:
                 return _reload(be, ui)
@@ -694,6 +727,14 @@ def cmd_sub(be, ui, args):
         name = re.sub(r"[|\r\n]", "", name)[:40]
         content = ("%s|%s" % (name, url)) if name else url
         be.local.atomic_write(path, content + "\n")
+        if args.json:
+            out = {"ok": True, "action": "set", "name": name, "url": url, "path": path}
+            if args.restart:
+                r = be.update_subscription()
+                out["reload"] = r
+                out["ok"] = bool(r.get("ok"))
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return EXIT_OK if out["ok"] else EXIT_FAIL
         ui.say(ui.ok("已写入订阅") + "  %s" % (name or "(未命名)"))
         if args.restart:
             return _reload(be, ui)
@@ -912,14 +953,22 @@ def be_local_main():
 
 
 def cmd_service(be, ui, args):
-    """start / stop / restart —— 走 cmd/main，保持与 fnOS 相同的生命周期。"""
+    """start / stop / restart —— fnOS 走 cmd/main，其余平台走 start.sh 或状态页托管控制接口。"""
     action = args.sub
-    main_sh = find_main_script()
-    if not main_sh:
-        die("未找到生命周期脚本 cmd/main（TRIM_APPDEST 异常？），"
-            "请在应用中心操作，或 --main 指定路径")
     if action in ("restart", "stop") and not args.yes:
         die("%s 会中断代理，加 --yes 确认" % action, EXIT_CONFIRM)
+    main_sh = find_main_script()
+    start_sh = os.path.join(HERE, "start.sh")
+    if not main_sh and os.path.isfile(start_sh) and os.name != "nt":
+        main_sh = start_sh
+    if not main_sh:
+        if action == "status":
+            return cmd_status(be, ui, args)
+        res = be._req("/api/core/control", "POST", {"action": action}, soft=True)
+        if res.get("ok"):
+            ui.say(ui.ok(res.get("message", "已执行 %s" % action)))
+            return EXIT_OK
+        die(res.get("message") or "未找到生命周期脚本 cmd/main，且状态页托管控制不可用")
     try:
         p = subprocess.run(["bash", main_sh, action], capture_output=True, text=True,
                            timeout=args.timeout + 60, cwd=os.path.dirname(main_sh))
@@ -961,6 +1010,36 @@ def cmd_api(be, ui, args):
             die("Clash API %s %s 失败：%s" % (args.method, path, err))
         res = {"ok": True}
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+def cmd_sysproxy(be, ui, args):
+    """查询或开关桌面系统代理（Windows / macOS）。"""
+    act = args.sub
+    if be.local:
+        cm = be.local.core_manager
+        if act == "status":
+            res = cm.get_system_proxy_status()
+        else:
+            res = cm.set_system_proxy(act == "on", int(be.local.PROXY_PORT))
+    else:
+        if act == "status":
+            res = be._req("/api/system_proxy")
+        else:
+            res = be._req("/api/system_proxy", "POST", {"enable": act == "on"})
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return EXIT_OK if res.get("ok", True) else EXIT_FAIL
+    if not res.get("supported"):
+        ui.say(ui.warn(res.get("message") or "当前平台不支持系统代理自动切换"))
+        return EXIT_OK
+    if res.get("enabled"):
+        ui.say(ui.ok("系统代理已开启") + "  %s" % (res.get("server") or ""))
+    else:
+        ui.say(ui.dim("系统代理未开启"))
+    if not res.get("ok", True):
+        ui.say(ui.bad(res.get("message") or "操作失败"))
+        return EXIT_FAIL
     return EXIT_OK
 
 
@@ -1071,6 +1150,10 @@ def build_parser():
     s.add_argument("method", nargs="?", default="GET", choices=["GET", "PUT", "POST", "DELETE"])
     s.add_argument("data", nargs="?", help="JSON 请求体")
     s.set_defaults(func=cmd_api)
+
+    s = sub.add_parser("sysproxy", parents=[common], help="系统代理开关（桌面端）")
+    s.add_argument("sub", nargs="?", default="status", choices=["status", "on", "off"])
+    s.set_defaults(func=cmd_sysproxy)
 
     s = sub.add_parser("version", parents=[common], help="版本与路径信息")
     s.set_defaults(func=cmd_version)

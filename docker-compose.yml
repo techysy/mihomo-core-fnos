@@ -1,0 +1,17 @@
+services:
+  mihomo-core:
+    image: ghcr.io/techysy/mihomo-core:latest
+    container_name: mihomo-core
+    restart: unless-stopped
+    ports:
+      - "7890:7890"
+      - "9090:9090"
+      - "9092:9092"
+    environment:
+      - TZ=Asia/Shanghai
+      - MIHOMO_PROXY_PORT=7890
+      - MIHOMO_API_PORT=9090
+      - MIHOMO_STATUS_PORT=9092
+      # - MIHOMO_STATUS_KEY=your-secret-key
+    volumes:
+      - ./data:/data

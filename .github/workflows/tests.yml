@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -27,24 +27,32 @@ jobs:
           python-version: "3.11"
 
       - name: 语法检查（bash 脚本）
+        if: runner.os != 'Windows'
         run: |
           set -euo pipefail
-          for f in cmd/*; do bash -n "$f"; done
+          for f in cmd/* server/start.sh; do bash -n "$f"; done
           echo "bash 语法 OK"
 
       - name: 语法检查（Python）
+        shell: bash
         run: |
           set -euo pipefail
-          python -m py_compile app/status_server.py app/mihomoctl scripts/selftest.py scripts/gen_icon.py
+          python -m py_compile app/core_manager.py app/status_server.py app/mihomoctl desktop/tray_core.py desktop/tray_app.py desktop/ctl_entry.py desktop/gen_desktop_icons.py mihomo_core/__init__.py mihomo_core/cli.py scripts/selftest.py scripts/gen_icon.py scripts/build-pypi.py scripts/render-pkg-manifests.py
           echo "python 语法 OK"
 
       - name: 生命周期脚本必须是 LF 且无 NUL
+        shell: bash
         run: |
           set -euo pipefail
           python - <<'PY'
           import pathlib, sys
           targets = list(pathlib.Path('cmd').glob('*')) + [
+              pathlib.Path('app/core_manager.py'),
               pathlib.Path('app/mihomoctl'), pathlib.Path('app/status_server.py'),
+              pathlib.Path('desktop/tray_core.py'), pathlib.Path('desktop/tray_app.py'),
+              pathlib.Path('desktop/ctl_entry.py'),
+              pathlib.Path('mihomo_core/cli.py'),
+              pathlib.Path('server/start.sh'),
               pathlib.Path('manifest'), pathlib.Path('wizard/config'),
               pathlib.Path('app/ui/config')]
           crlf = [str(p) for p in targets if p.is_file() and b'\r' in p.read_bytes()]
@@ -57,6 +65,7 @@ jobs:
           PY
 
       - name: 页面不得含浏览器原生弹窗
+        shell: bash
         run: |
           set -euo pipefail
           python - <<'PY'

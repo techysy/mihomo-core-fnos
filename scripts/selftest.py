@@ -17,6 +17,7 @@
 """
 import argparse
 import gzip
+import io
 import json
 import os
 import platform
@@ -30,6 +31,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(ROOT, "app")
@@ -166,11 +168,21 @@ class FakeServer(object):
                         size = os.path.getsize(outer.gz)
                     except OSError:
                         size = 0
+                    arch = outer.arch()
+                    zip_bytes = outer._make_zip_bytes()
                     return self._send(json.dumps({
                         "tag_name": FAKE_TAG, "name": FAKE_TAG,
-                        "assets": [{"name": "mihomo-linux-%s-%s.gz" % (outer.arch(), FAKE_TAG),
-                                   "browser_download_url": "http://127.0.0.1:%d/dl.gz" % outer.port,
-                                   "size": size}]}).encode())
+                        "assets": [
+                            {"name": "mihomo-linux-%s-%s.gz" % (arch, FAKE_TAG),
+                             "browser_download_url": "http://127.0.0.1:%d/dl.gz" % outer.port,
+                             "size": size},
+                            {"name": "mihomo-darwin-%s-%s.gz" % (arch, FAKE_TAG),
+                             "browser_download_url": "http://127.0.0.1:%d/dl.gz" % outer.port,
+                             "size": size},
+                            {"name": "mihomo-windows-%s-%s.zip" % (arch, FAKE_TAG),
+                             "browser_download_url": "http://127.0.0.1:%d/dl.zip" % outer.port,
+                             "size": len(zip_bytes)},
+                        ]}).encode())
                 if self.path == "/panel-dl":
                     if outer.panel is None or not os.path.isfile(outer.panel):
                         return self._send(None, code=404)
@@ -182,6 +194,16 @@ class FakeServer(object):
                         return self._send(raw[:40], "application/octet-stream")
                     if outer.mode == "badbin":
                         return self._send(gzip.compress(b"not a kernel"), "application/octet-stream")
+                    return self._send(raw, "application/octet-stream")
+                if self.path == "/dl.zip":
+                    raw = outer._make_zip_bytes()
+                    if outer.mode == "truncated":
+                        return self._send(raw[:40], "application/octet-stream")
+                    if outer.mode == "badbin":
+                        buf = io.BytesIO()
+                        with zipfile.ZipFile(buf, "w") as zf:
+                            zf.writestr("mihomo-windows-amd64.exe", b"not a kernel")
+                        return self._send(buf.getvalue(), "application/octet-stream")
                     return self._send(raw, "application/octet-stream")
                 self._send(None, code=404)
 
@@ -198,6 +220,17 @@ class FakeServer(object):
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def _make_zip_bytes(self):
+        try:
+            with gzip.open(self.gz, "rb") as f:
+                payload = f.read()
+        except Exception:
+            payload = (FAKE_KERNEL % FAKE_NEW_VER).encode()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("mihomo-windows-%s.exe" % self.arch(), payload)
+        return buf.getvalue()
 
     @staticmethod
     def arch():
@@ -1706,14 +1739,283 @@ def test_packaging(rep, work):
     ver_manifest = grab("manifest", r"^version\s*=\s*([0-9.]+)")
     ver_server = grab("app/status_server.py", r'MIHOMO_APP_VERSION", "([0-9.]+)"')
     ver_main = grab("cmd/main", r"\$\{MIHOMO_APP_VERSION:-([0-9.]+)\}")
+    ver_pyproject = grab("pyproject.toml", r'^version\s*=\s*"([0-9.]+)"')
+    ver_pkg = grab("mihomo_core/__init__.py", r'^__version__\s*=\s*"([0-9.]+)"')
+    ver_docker = grab("Dockerfile", r'^ARG APP_VERSION=([0-9.]+)')
+    ver_iss = grab("desktop/installer.iss", r'#define AppVersion "([0-9.]+)"')
     rep.check("manifest 版本可读", bool(ver_manifest), "x.y.z", str(ver_manifest))
     rep.eq("状态页默认版本与 manifest 一致", ver_server, ver_manifest)
     rep.eq("cmd/main 默认版本与 manifest 一致", ver_main, ver_manifest)
+    rep.eq("pyproject.toml 版本与 manifest 一致", ver_pyproject, ver_manifest)
+    rep.eq("mihomo_core 版本与 manifest 一致", ver_pkg, ver_manifest)
+    rep.eq("Dockerfile 默认版本与 manifest 一致", ver_docker, ver_manifest)
+    rep.eq("installer.iss 默认版本与 manifest 一致", ver_iss, ver_manifest)
+
+    # 全平台基础设施文件存在性检查
+    for rel in (
+        "Dockerfile", "docker-compose.yml", ".dockerignore",
+        "app/core_manager.py", "server/start.sh", "server/mihomo-core.service",
+        "desktop/tray_app.py", "desktop/tray_core.py", "desktop/ctl_entry.py",
+        "desktop/requirements.txt", "desktop/gen_desktop_icons.py",
+        "desktop/installer.iss", "desktop/build.ps1", "desktop/build.sh",
+        "desktop/icon.png", "desktop/icon.ico", "desktop/icon-tray-on.png",
+        "desktop/icon-tray-off.png", "desktop/icon-template.png",
+        "docs/architecture-light.svg", "docs/architecture.svg",
+        "scripts/gen_arch_svg.py",
+        "pyproject.toml", "mihomo_core/__init__.py", "mihomo_core/cli.py",
+        "scripts/build-pypi.py", "scripts/render-pkg-manifests.py",
+        "packaging/homebrew/mihomo-core.rb.tmpl",
+        "packaging/winget/techysy.MihomoCore.yaml.tmpl",
+        "packaging/winget/techysy.MihomoCore.installer.yaml.tmpl",
+        "packaging/winget/techysy.MihomoCore.locale.en-US.yaml.tmpl",
+        "packaging/winget/techysy.MihomoCore.locale.zh-CN.yaml.tmpl",
+        ".github/workflows/docker-publish.yml", ".github/workflows/build-server.yml",
+        ".github/workflows/build-desktop-win.yml", ".github/workflows/build-desktop-mac.yml",
+        ".github/workflows/publish-pypi.yml", ".github/workflows/update-pkg-manifests.yml",
+    ):
+        rep.check("全平台产物文件存在: %s" % rel, os.path.isfile(os.path.join(ROOT, rel)))
+
+
+def test_crossplatform(rep, tmp):
+    """跨平台抽象：OS/架构/数据目录隔离/只读目录回退/.zip 热更新/托管进程/订阅 API。"""
+    print("\n[crossplatform] 跨平台路径 / .zip 热更新 / 托管与订阅 API")
+    if APP not in sys.path:
+        sys.path.insert(0, APP)
+    import core_manager as CM
+
+    # 1) OS 与资产候选名
+    rep.eq("Linux 资产名", CM.core_asset_candidates("linux", "amd64", "v1.0.0"),
+           ["mihomo-linux-amd64-v1.0.0.gz"])
+    rep.eq("macOS 资产名", CM.core_asset_candidates("darwin", "arm64", "v1.0.0")[0],
+           "mihomo-darwin-arm64-v1.0.0.gz")
+    rep.eq("Windows 资产名", CM.core_asset_candidates("windows", "amd64", "v1.0.0")[0],
+           "mihomo-windows-amd64-v1.0.0.zip")
+    rep.eq("Windows 二进制名", CM.core_bin_name("windows"), "mihomo.exe")
+    rep.eq("Linux 二进制名", CM.core_bin_name("linux"), "mihomo")
+
+    # 2) 数据目录解析隔离
+    orig_env = os.environ.get("MIHOMO_DATA_DIR")
+    try:
+        os.environ["MIHOMO_DATA_DIR"] = "/custom/data"
+        rep.eq("MIHOMO_DATA_DIR 优先", CM.resolve_data_dir("/x/status_server.py"), "/custom/data")
+        os.environ.pop("MIHOMO_DATA_DIR", None)
+        fnos_script = os.path.abspath(os.sep.join(["", "vol4", "@appcenter", "mihomo-core", "status_server.py"]))
+        rep.eq("fnOS @appcenter 推导 @appdata",
+               CM.resolve_data_dir(fnos_script),
+               os.path.abspath(os.sep.join(["", "vol4", "@appdata", "mihomo-core"])))
+    finally:
+        if orig_env is not None:
+            os.environ["MIHOMO_DATA_DIR"] = orig_env
+        else:
+            os.environ.pop("MIHOMO_DATA_DIR", None)
+
+    # 3) zip 解压与 zip-slip 越界拦截
+    zwork = os.path.join(tmp, "cp_zip")
+    os.makedirs(zwork, exist_ok=True)
+    good_zip = os.path.join(zwork, "good.zip")
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("mihomo-windows-amd64.exe", b"hello-win")
+    out_exe = os.path.join(zwork, "out", "mihomo.exe")
+    CM.extract_core_archive(good_zip, out_exe, is_zip=True)
+    rep.check("zip 安全解压成功", os.path.isfile(out_exe) and open(out_exe, "rb").read() == b"hello-win")
+
+    evil_zip = os.path.join(zwork, "evil.zip")
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../escape.exe", b"bad")
+    evil_blocked = False
+    try:
+        CM.extract_core_archive(evil_zip, os.path.join(zwork, "out2", "mihomo.exe"), is_zip=True)
+    except RuntimeError as e:
+        evil_blocked = "越界" in str(e)
+    rep.check("zip 越界路径被拦截", evil_blocked)
+
+    # 4) 只读目录模式 (MIHOMO_CORE_STORE=data) 下 .zip 热更新落盘 DATA_DIR/bin
+    data = os.path.join(tmp, "cp_data")
+    appdir = os.path.join(tmp, "cp_app")
+    os.makedirs(data, exist_ok=True)
+    os.makedirs(appdir, exist_ok=True)
+    bundled = os.path.join(appdir, "mihomo")
+    write_fake_kernel(bundled, FAKE_OLD_VER)
+    gz = os.path.join(tmp, "cp_fake.gz")
+    with gzip.open(gz, "wb") as f:
+        f.write((FAKE_KERNEL % FAKE_NEW_VER).encode())
+
+    api_port, api_srv = start_unreachable_api()
+    orig_os_env = os.environ.get("MIHOMO_CORE_OS")
+    orig_store_env = os.environ.get("MIHOMO_CORE_STORE")
+    try:
+        with FakeServer(gz) as gh:
+            os.environ["MIHOMO_CORE_OS"] = "windows"
+            os.environ["MIHOMO_CORE_STORE"] = "data"
+            S = load_engine(data, bundled, gh.port, api_port)
+            install_fake_subprocess(S)
+            r = S.do_update_core()
+            data_exe = os.path.join(data, "bin", "mihomo.exe")
+            rep.check("Windows .zip + DATA_DIR/bin 热更新成功",
+                      r.get("ok") is True and os.path.isfile(data_exe),
+                      "ok=true & DATA_DIR/bin/mihomo.exe exists", str(r)[:200])
+            rep.eq("随包旧二进制未被改动", S.core_version(bin_path=bundled), FAKE_OLD_VER)
+            rep.eq("DATA_DIR/bin 更新为新版", S.core_version(bin_path=data_exe), FAKE_NEW_VER)
+            rep.eq("find_core_binary 优先选用更新后的 DATA_DIR/bin",
+                   CM.find_core_binary(appdir, data), data_exe)
+    finally:
+        if orig_os_env is not None:
+            os.environ["MIHOMO_CORE_OS"] = orig_os_env
+        else:
+            os.environ.pop("MIHOMO_CORE_OS", None)
+        if orig_store_env is not None:
+            os.environ["MIHOMO_CORE_STORE"] = orig_store_env
+        else:
+            os.environ.pop("MIHOMO_CORE_STORE", None)
+        api_srv.shutdown()
+        api_srv.server_close()
+
+    # 5) 最小配置生成与 HTTP /api/subscription + 页面状态检查
+    min_cfg = CM.minimal_config_yaml("7890", "9090", bind_host="127.0.0.1", allow_lan=False)
+    rep.check("最小配置含 external-ui 与 Ai 策略组",
+              "external-ui: ui" in min_cfg and "💬 Ai平台" in min_cfg and "127.0.0.1:9090" in min_cfg)
+
+    hdata = os.path.join(tmp, "cp_http")
+    os.makedirs(hdata, exist_ok=True)
+    port = free_port()
+    key = "cp-secret"
+    api_port2, api_srv2 = start_unreachable_api()
+    env = dict(os.environ, MIHOMO_DATA_DIR=hdata, MIHOMO_STATUS_PORT=str(port),
+               MIHOMO_CLASH_API="http://127.0.0.1:%d" % api_port2,
+               MIHOMO_STATUS_KEY=key, PYTHONIOENCODING="utf-8")
+    srv = subprocess.Popen([sys.executable, "-I", os.path.join(APP, "status_server.py")], env=env)
+    time.sleep(1.5)
+    try:
+        def hreq(path, method="GET", payload=None, key_hdr=None):
+            body = json.dumps(payload).encode() if payload is not None else None
+            hdr = {"Content-Type": "application/json"} if body else {}
+            if key_hdr:
+                hdr["X-Api-Key"] = key_hdr
+            r = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=body,
+                                       headers=hdr, method=method)
+            try:
+                with urllib.request.urlopen(r, timeout=15) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode("utf-8", "replace"))
+
+        code, _ = hreq("/api/subscription", "POST", {"action": "set", "url": "https://a.example/sub?token=secret123"})
+        rep.eq("未带密钥写订阅返回 401", code, 401)
+        code, d = hreq("/api/subscription", "POST",
+                       {"action": "set", "name": "测试", "url": "https://a.example/sub?token=secret123"},
+                       key_hdr=key)
+        rep.check("带密钥保存订阅成功", code == 200 and d.get("ok") is True)
+        code, d = hreq("/api/subscription")
+        rep.check("未鉴权 GET /api/subscription 遮蔽 token",
+                  code == 200 and d.get("configured") is True and d.get("masked") is True and "secret123" not in (d.get("url") or ""))
+        code, d = hreq("/api/subscription", key_hdr=key)
+        rep.check("带密钥 GET /api/subscription 返回完整 URL",
+                  code == 200 and d.get("masked") is False and "secret123" in (d.get("url") or ""))
+        with urllib.request.urlopen("http://127.0.0.1:%d/setup" % port, timeout=10) as rsetup:
+            setup_html = rsetup.read().decode("utf-8", "replace")
+            rep.check("/setup 页面含订阅初始化与全平台提示卡片",
+                      rsetup.status == 200 and "initBanner" in setup_html and "platformCard" in setup_html
+                      and "var SETUP_MODE = '1' === '1'" in setup_html)
+        code, d = hreq("/api/subscription", "POST", {"action": "clear"}, key_hdr=key)
+        rep.check("清除订阅成功", code == 200 and d.get("ok") is True)
+        code, d = hreq("/api/status")
+        rep.check("status 包含跨平台字段",
+                  all(k in d for k in ("os", "host", "managed_core", "install_channel", "allow_lan", "system_proxy_supported")))
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=8)
+        except Exception:
+            srv.kill()
+        api_srv2.shutdown()
+        api_srv2.server_close()
+
+    # 6) 桌面托盘纯逻辑（默认本机 127.0.0.1 / 配置持久化 / 发布检查 / headless 启动 / 包管理清单渲染）
+    desk_dir = os.path.join(ROOT, "desktop")
+    if desk_dir not in sys.path:
+        sys.path.insert(0, desk_dir)
+    import tray_core as TC
+
+    d_cfg_dir = os.path.join(tmp, "desk_cfg")
+    cfg0 = TC.load_desktop_config(d_cfg_dir)
+    rep.eq("桌面默认不开启局域网暴露", cfg0.get("allow_lan"), False)
+    env_desk = TC.desktop_env_from_config(cfg0, d_cfg_dir)
+    rep.eq("桌面默认监听 127.0.0.1", env_desk.get("MIHOMO_BIND_HOST"), "127.0.0.1")
+    rep.eq("桌面默认关闭 allow-lan", env_desk.get("MIHOMO_ALLOW_LAN"), "0")
+    TC.save_desktop_config(d_cfg_dir, {"allow_lan": True, "auto_sys_proxy": True})
+    cfg1 = TC.load_desktop_config(d_cfg_dir)
+    rep.eq("桌面配置持久化 allow_lan=True", cfg1.get("allow_lan"), True)
+    env_desk1 = TC.desktop_env_from_config(cfg1, d_cfg_dir)
+    rep.eq("开启局域网后绑定 0.0.0.0", env_desk1.get("MIHOMO_BIND_HOST"), "0.0.0.0")
+    rep.check("桌面托盘双语词条可用", "MetaCubeXD" in TC.tr("menu.openPanel", loc="zh-CN"))
+
+    # 假 Release 检查桌面更新
+    import http.server
+    class RelH(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/techysy/mihomo-core/releases/tag/v9.9.9",
+                "assets": [
+                    {"name": "MihomoCore-Win-Setup-9.9.9-x64.exe", "browser_download_url": "https://x/win.exe"},
+                    {"name": "MihomoCore-Mac-Setup-9.9.9-arm64.dmg", "browser_download_url": "https://x/mac.dmg"},
+                ],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *a):
+            pass
+    rel_port = free_port()
+    rel_srv = http.server.ThreadingHTTPServer(("127.0.0.1", rel_port), RelH)
+    threading.Thread(target=rel_srv.serve_forever, daemon=True).start()
+    try:
+        r_win = TC.check_desktop_release("1.2.6", gh_api="http://127.0.0.1:%d" % rel_port, platform_name="win32")
+        rep.check("桌面更新识别 Windows Setup 新版", r_win.get("has_update") and r_win.get("asset") == "MihomoCore-Win-Setup-9.9.9-x64.exe")
+        r_mac = TC.check_desktop_release("1.2.6", gh_api="http://127.0.0.1:%d" % rel_port, platform_name="darwin", machine="arm64")
+        rep.check("桌面更新识别 macOS arm64 dmg 新版", r_mac.get("has_update") and r_mac.get("asset") == "MihomoCore-Mac-Setup-9.9.9-arm64.dmg")
+    finally:
+        rel_srv.shutdown()
+        rel_srv.server_close()
+
+    cp_hc = subprocess.run([sys.executable, os.path.join(desk_dir, "tray_app.py"), "--headless-check"],
+                           capture_output=True, text=True, timeout=15)
+    rep.check("桌面托盘 headless-check 正常", cp_hc.returncode == 0 and "OK version=" in (cp_hc.stdout or ""))
+
+    cp_py = subprocess.run([sys.executable, "-m", "mihomo_core.cli", "version"],
+                           cwd=ROOT, capture_output=True, text=True, timeout=15)
+    rep.check("mihomo-core CLI version 正常", cp_py.returncode == 0 and "mihomo-core v" in (cp_py.stdout or ""))
+
+    cp_ctl_entry = subprocess.run([sys.executable, os.path.join(desk_dir, "ctl_entry.py"), "sysproxy", "status", "--json"],
+                                  capture_output=True, text=True, timeout=15)
+    rep.check("Desktop ctl_entry sysproxy --json 正常",
+              cp_ctl_entry.returncode == 0 and '"supported"' in (cp_ctl_entry.stdout or ""))
+    cp_py_ctl = subprocess.run([sys.executable, "-m", "mihomo_core.cli", "ctl", "sub", "show", "--json", "--data-dir", hdata],
+                               cwd=ROOT, capture_output=True, text=True, timeout=15)
+    rep.check("mihomo-core ctl sub show --json 正常",
+              cp_py_ctl.returncode == 0 and '"configured"' in (cp_py_ctl.stdout or ""))
+
+    out_pkg = os.path.join(tmp, "pkg_out")
+    cp_rm = subprocess.run([
+        sys.executable, os.path.join(ROOT, "scripts", "render-pkg-manifests.py"),
+        "--version", "1.2.6", "--win-sha256", "a" * 64, "--src-sha256", "b" * 64, "--out-dir", out_pkg,
+    ], capture_output=True, text=True, timeout=15)
+    rb_file = os.path.join(out_pkg, "homebrew", "mihomo-core.rb")
+    wg_inst = os.path.join(out_pkg, "winget", "manifests", "t", "techysy", "MihomoCore", "1.2.6",
+                           "techysy.MihomoCore.installer.yaml")
+    rep.check("Homebrew & winget 清单渲染成功",
+              cp_rm.returncode == 0 and os.path.isfile(rb_file) and os.path.isfile(wg_inst))
+    rep.check("Homebrew Formula 含正确 sha256 与仓库 URL",
+              ("b" * 64) in open(rb_file, encoding="utf-8").read()
+              and "https://github.com/techysy/mihomo-core" in open(rb_file, encoding="utf-8").read())
+    rep.check("winget installer 含大写 SHA256", ("A" * 64) in open(wg_inst, encoding="utf-8").read())
 
 
 def main():
     ap = argparse.ArgumentParser(description="mihomo-core 离线自测")
-    ap.add_argument("--only", choices=["engine", "http", "cli", "packaging"], action="append")
+    ap.add_argument("--only", choices=["engine", "http", "cli", "packaging", "crossplatform"], action="append")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--keep", action="store_true", help="保留 .selftest 目录")
     args = ap.parse_args()
@@ -1728,7 +2030,7 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     rep = Reporter(verbose=args.verbose)
     suites = {"engine": test_engine, "http": test_http, "cli": test_cli,
-              "packaging": test_packaging}
+              "packaging": test_packaging, "crossplatform": test_crossplatform}
     which = args.only or list(suites)
     try:
         for name in which:

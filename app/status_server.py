@@ -43,6 +43,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import core_manager  # noqa: E402
+
 # ─────────────────────────────────────────────────────────────────
 # 配置（全部可用环境变量覆盖）
 # ─────────────────────────────────────────────────────────────────
@@ -58,13 +64,22 @@ def _port_env(name, default):
 PORT = _port_env("MIHOMO_STATUS_PORT", 9092)
 PROXY_PORT = str(_port_env("MIHOMO_PROXY_PORT", 7890))
 API_PORT = str(_port_env("MIHOMO_API_PORT", 9090))
+BIND_HOST = (os.environ.get("MIHOMO_BIND_HOST") or "0.0.0.0").strip() or "0.0.0.0"
+ALLOW_LAN = (os.environ.get("MIHOMO_ALLOW_LAN", "1").strip().lower() not in ("0", "false", "no"))
+MANAGE_CORE = os.environ.get("MIHOMO_MANAGE_CORE", "").strip().lower() in ("1", "true", "yes")
+INSTALL_CHANNEL = (os.environ.get("MIHOMO_INSTALL_CHANNEL") or "").strip() or (
+    "fnos" if "@appcenter" in os.path.abspath(__file__) else "standalone"
+)
 CLASH_API = os.environ.get("MIHOMO_CLASH_API", "http://127.0.0.1:%s" % API_PORT)
-APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "1.2.6")
+APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "2.0.0")
 # 可选：设置后所有「会改状态」的接口需要 X-Api-Key 请求头或 ?key= 查询参数
 API_KEY = os.environ.get("MIHOMO_STATUS_KEY", "").strip()
 # 跳过 `mihomo -t` 配置校验（校验本身不可用时逃生用，默认不跳过）
 SKIP_CONFIG_TEST = os.environ.get("MIHOMO_SKIP_CONFIG_TEST", "") == "1"
 CORE_ASSET_ARCH = os.environ.get("MIHOMO_CORE_ARCH", "").strip()
+ALLOW_SYS_PROXY = (os.environ.get("MIHOMO_ALLOW_SYS_PROXY") or (
+    "1" if core_manager.core_os() in ("windows", "darwin") else "0"
+)).strip().lower() in ("1", "true", "yes")
 
 MIHOMO_REPO = os.environ.get("MIHOMO_REPO", "MetaCubeX/mihomo")
 # 面板上游：MetaCubeXD 官方前端，release 资产 compressed-dist.tgz 就是可直接托管的静态站
@@ -110,27 +125,8 @@ def _clash_api_parts():
 
 
 def _default_data_dir():
-    """从 status_server.py 所在位置推导数据目录（避免硬编码存储卷路径）。
-
-    脚本位置: <vol>/@appcenter/<app>[/target]/status_server.py
-    数据目录: <vol>/@appdata/<app>
-    """
-    script = os.path.abspath(__file__)
-    parts = script.split(os.sep)
-    if "@appcenter" in parts:
-        idx = parts.index("@appcenter")
-        if idx + 1 < len(parts):
-            vol = os.sep.join(parts[:idx])
-            app = parts[idx + 1]
-            if vol and app:
-                return os.path.join(vol, "@appdata", app)
-    # 兜底: 从当前目录向上找 @appdata/<app>
-    d = os.path.dirname(script)
-    for _ in range(4):
-        if os.path.basename(os.path.dirname(d)) == "@appdata":
-            return os.path.dirname(d)
-        d = os.path.dirname(d)
-    return os.path.join(os.path.dirname(script), "@appdata")
+    """解析默认数据目录：fnOS @appcenter 走 @appdata，其余平台走用户数据目录。"""
+    return core_manager.resolve_data_dir(__file__)
 
 
 DATA_DIR = os.environ.get("MIHOMO_DATA_DIR") or _default_data_dir()
@@ -150,17 +146,15 @@ BRAND = "#ff6a00"  # 橙色主题
 
 
 def find_core_binary():
-    """定位内核二进制（兼容 fnOS 的 target/ 布局）。"""
+    """定位内核二进制（兼容 fnOS target/、Windows .exe 及可写 DATA_DIR/bin）。"""
     app_dir = os.path.dirname(os.path.abspath(__file__))
-    for cand in (os.path.join(app_dir, "mihomo"),
-                 os.path.join(app_dir, "target", "mihomo")):
-        if os.path.isfile(cand):
-            return cand
-    return None
+    return core_manager.find_core_binary(app_dir, DATA_DIR)
 
 
 CORE_BIN = find_core_binary()
 APP_DIR = os.path.dirname(CORE_BIN) if CORE_BIN else os.path.dirname(os.path.abspath(__file__))
+CORE_MANAGER = None
+_HTTPD_REF = None
 
 
 def find_main_script():
@@ -328,25 +322,16 @@ def run_config_test(cfg_path):
     return (False, summary)
 
 
-ARCH_MAP = {
-    "x86_64": ["amd64"], "amd64": ["amd64"],
-    "aarch64": ["arm64"], "arm64": ["arm64"],
-    "i386": ["386"], "i686": ["386"],
-    "armv8l": ["arm64", "armv7"], "armv7l": ["armv7", "armv6"],
-    "armv6l": ["armv6", "armv5"], "armv5": ["armv5"],
-    "ppc64le": ["ppc64le"], "riscv64": ["riscv64"], "s390x": ["s390x"],
-    "loongarch64": ["loong64-abi1", "loong64-abi2"],
-    "mips64": ["mips64"], "mips64l": ["mips64le"], "mips": ["mips-hardfloat"],
-    "mipsel": ["mipsle-hardfloat", "mipsle-softfloat"],
-}
+ARCH_MAP = core_manager.ARCH_MAP
+
+
+def core_os():
+    return core_manager.core_os()
 
 
 def core_arch_candidates():
     """当前平台可尝试的资产架构名（按优先级）。"""
-    if CORE_ASSET_ARCH:
-        return [CORE_ASSET_ARCH]
-    m = (platform.machine() or "").lower()
-    return ARCH_MAP.get(m) or [m or "amd64"]
+    return core_manager.core_arch_candidates(CORE_ASSET_ARCH)
 
 
 def core_arch():
@@ -415,12 +400,13 @@ def clash_api_strict(path, method="GET", payload=None, timeout=10):
         return (False, "%s: %s" % (type(e).__name__, e))
 
 
-def core_version(timeout=10):
+def core_version(timeout=10, bin_path=None):
     """读内核二进制自身版本（不依赖 API）。"""
-    if not CORE_BIN:
+    target = bin_path or CORE_BIN
+    if not target:
         return ""
     try:
-        out = subprocess.run([CORE_BIN, "-v"], capture_output=True, text=True, timeout=timeout).stdout
+        out = subprocess.run([target, "-v"], capture_output=True, text=True, timeout=timeout).stdout
     except Exception:
         return ""
     m = re.search(r"v?(\d+\.\d+\.\d+)", out or "")
@@ -534,8 +520,9 @@ SUB_PORT_KEYS = {
     "mixed-port": "mixed-port: %s" % PROXY_PORT,
     "port": "port: %s" % PROXY_PORT,
     "socks-port": "socks-port: %s" % PROXY_PORT,
-    "external-controller": "external-controller: '0.0.0.0:%s'" % API_PORT,
-    "allow-lan": "allow-lan: true",
+    "external-controller": "external-controller: '%s:%s'" % (
+        "0.0.0.0" if ALLOW_LAN else "127.0.0.1", API_PORT),
+    "allow-lan": "allow-lan: %s" % ("true" if ALLOW_LAN else "false"),
 }
 
 RULE_TYPES = ("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "IP-CIDR",
@@ -941,7 +928,9 @@ def do_update_subscription(task=None):
 
 
 def _core_alive():
-    """PID 文件里的内核进程是否存活。"""
+    """托管内核或 PID 文件里的内核进程是否存活。"""
+    if CORE_MANAGER is not None and CORE_MANAGER.is_running():
+        return True
     try:
         with open(os.path.join(DATA_DIR, "mihomo.pid")) as f:
             pid = int(f.read().strip())
@@ -971,7 +960,7 @@ def _core_alive():
 def latest_release():
     """查询 mihomo 最新 release（失败抛 HttpError）。
 
-    按平台候选架构依次匹配 release 资产；全部落空时给出明确原因，
+    按平台 OS + 候选架构依次匹配 release 资产；全部落空时给出明确原因，
     而不是拿着一个不存在的 URL 去下载然后报「下载失败」。
     """
     info = http_get_json("%s/repos/%s/releases/latest" % (GH_API, MIHOMO_REPO),
@@ -981,27 +970,29 @@ def latest_release():
         raise HttpError("未获取到最新版本号")
     assets = {a.get("name"): a for a in (info.get("assets") or []) if a.get("name")}
     cands = core_arch_candidates()
+    os_n = core_os()
     machine = (platform.machine() or "?")
     for arch in cands:
-        exact = "mihomo-linux-%s-%s.gz" % (arch, tag)
-        a = assets.get(exact)
-        if a:
-            url = a.get("browser_download_url") or ""
-            if url and GH_BASE not in url:
-                # 镜像场景：换成配置的域，保留其余路径
-                url = GH_BASE + urllib.parse.urlparse(url).path
-            return {"tag": tag, "version": tag.lstrip("v"), "arch": arch,
-                    "asset": exact, "url": url, "size": a.get("size") or 0,
-                    "name": info.get("name") or tag, "machine": machine}
+        for exact in core_manager.core_asset_candidates(os_n, arch, tag):
+            a = assets.get(exact)
+            if a:
+                url = a.get("browser_download_url") or ""
+                if url and GH_BASE not in url:
+                    # 镜像场景：换成配置的域，保留其余路径
+                    url = GH_BASE + urllib.parse.urlparse(url).path
+                return {"tag": tag, "version": tag.lstrip("v"), "os": os_n, "arch": arch,
+                        "asset": exact, "url": url, "size": a.get("size") or 0,
+                        "name": info.get("name") or tag, "machine": machine}
     if not assets:
         # 拿不到资产清单（限流 / 镜像 API 精简）：按命名规则拼 URL，失败再说
         arch = cands[0]
-        exact = "mihomo-linux-%s-%s.gz" % (arch, tag)
-        return {"tag": tag, "version": tag.lstrip("v"), "arch": arch, "asset": exact,
+        exact = core_manager.core_asset_candidates(os_n, arch, tag)[0]
+        return {"tag": tag, "version": tag.lstrip("v"), "os": os_n, "arch": arch,
+                "asset": exact,
                 "url": "%s/%s/releases/download/%s/%s" % (GH_BASE, MIHOMO_REPO, tag, exact),
                 "size": 0, "name": info.get("name") or tag, "machine": machine}
-    raise HttpError("上游 release %s 没有适配本机 %s 的内核（已尝试 %s）"
-                    % (tag, machine, "/".join(cands)))
+    raise HttpError("上游 release %s 没有适配本机 %s/%s 的内核（已尝试 %s）"
+                    % (tag, os_n, machine, "/".join(cands)))
 
 
 # release 查询结果缓存：一次点击会先「检查」再「更新」，避免两次打 GitHub API（限流）
@@ -1060,14 +1051,18 @@ def do_core_check(task=None):
 def do_update_core(task=None):
     """内核热更新：查版本 → 下载 → 解压校验 → 原子替换 → 重启。任一步失败保留原内核。
 
-    下载源固定由服务端向 GitHub（或 MIHOMO_GITHUB_BASE 指定的镜像）查询得到，
-    不接受客户端传入 URL —— 否则局域网内可诱导 NAS 下载并执行任意二进制。
+    支持 Linux/macOS (.gz) 与 Windows (.zip)；若安装目录只读（桌面安装包），自动落盘到
+    DATA_DIR/bin/ 并停用托管内核释放文件锁。下载源固定由服务端向 GitHub 查询得到。
     """
+    global CORE_BIN
+
     def step(i, detail=""):
         if task:
             task.goto(i, detail)
 
-    if not CORE_BIN:
+    use_data_bin = core_manager.should_store_core_in_data_dir(CORE_BIN, DATA_DIR)
+    dest_bin = core_manager.data_core_path(DATA_DIR) if use_data_bin else CORE_BIN
+    if not dest_bin:
         return {"ok": False, "message": "未找到内核二进制，无法热更新"}
 
     step(0, "读取当前版本…")
@@ -1083,76 +1078,100 @@ def do_update_core(task=None):
     tag, new_ver, url = rel["tag"], rel["version"], rel["url"]
     if ver_tuple(cur) >= ver_tuple(new_ver):
         return {"ok": True, "message": "已是最新版本 v%s" % (cur or new_ver), "version": cur, "uptodate": True}
-    tmp_gz = os.path.join(DATA_DIR, "mihomo.new.gz")
-    tmp_bin = os.path.join(DATA_DIR, "mihomo.new")
-    cleanup_tmp(tmp_gz, tmp_bin)
+
+    is_zip = url.lower().endswith(".zip") or (rel.get("asset") or "").lower().endswith(".zip")
+    tmp_archive = os.path.join(DATA_DIR, "mihomo.new.zip" if is_zip else "mihomo.new.gz")
+    tmp_bin = os.path.join(DATA_DIR, "mihomo.new.exe" if core_os() == "windows" else "mihomo.new")
+    cleanup_tmp(tmp_archive, tmp_bin)
 
     step(1, "下载 %s…" % rel["asset"])
     try:
-        nbytes = http_download(url, tmp_gz, timeout=300, max_bytes=MAX_CORE_BYTES)
+        nbytes = http_download(url, tmp_archive, timeout=300, max_bytes=MAX_CORE_BYTES)
     except Exception as e:
-        cleanup_tmp(tmp_gz, tmp_bin)
+        cleanup_tmp(tmp_archive, tmp_bin)
         return {"ok": False, "message": "下载失败: %s" % e}
 
     step(2, "解压并校验…")
     try:
-        with gzip.open(tmp_gz, "rb") as fin, open(tmp_bin, "wb") as fout:
-            shutil.copyfileobj(fin, fout)
-        os.chmod(tmp_bin, 0o755)
+        core_manager.extract_core_archive(tmp_archive, tmp_bin, is_zip=is_zip)
         out = subprocess.run([tmp_bin, "-v"], capture_output=True, text=True, timeout=15).stdout or ""
         if new_ver not in out:
             raise RuntimeError("解压后版本校验失败：%s" % out.strip()[:120])
     except Exception as e:
-        cleanup_tmp(tmp_gz, tmp_bin)
+        cleanup_tmp(tmp_archive, tmp_bin)
         return {"ok": False, "message": "解压/校验失败: %s" % e}
 
     step(3, "原子替换二进制…")
-    backup = CORE_BIN + ".bak"
+    was_managed_running = bool(CORE_MANAGER is not None and CORE_MANAGER.is_running())
+    if was_managed_running:
+        # Windows 正在运行的 .exe 会锁文件；替换前先停托管进程
+        CORE_MANAGER.stop()
+
+    os.makedirs(os.path.dirname(os.path.abspath(dest_bin)), exist_ok=True)
+    backup = dest_bin + ".bak"
+    had_dest = os.path.isfile(dest_bin)
     try:
         cleanup_tmp(backup)
-        os.rename(CORE_BIN, backup)
+        if had_dest:
+            os.rename(dest_bin, backup)
         try:
-            shutil.move(tmp_bin, CORE_BIN)
-            os.chmod(CORE_BIN, 0o755)
-        except Exception:
-            os.rename(backup, CORE_BIN)  # 回滚
-            raise
-    except Exception as e:
-        cleanup_tmp(tmp_gz, tmp_bin)
-        if os.path.isfile(backup) and not os.path.isfile(CORE_BIN):
+            shutil.move(tmp_bin, dest_bin)
             try:
-                os.rename(backup, CORE_BIN)
+                os.chmod(dest_bin, 0o755)
             except OSError:
                 pass
+        except Exception:
+            if had_dest and os.path.isfile(backup) and not os.path.isfile(dest_bin):
+                os.rename(backup, dest_bin)
+            raise
+    except Exception as e:
+        cleanup_tmp(tmp_archive, tmp_bin)
+        if had_dest and os.path.isfile(backup) and not os.path.isfile(dest_bin):
+            try:
+                os.rename(backup, dest_bin)
+            except OSError:
+                pass
+        if was_managed_running and CORE_MANAGER is not None:
+            CORE_MANAGER.start(wait_seconds=15)
         return {"ok": False, "message": "替换失败: %s" % e}
 
     # 校验新内核可执行；不行就回滚
-    verify = core_version()
+    verify = core_version(bin_path=dest_bin)
     if verify != new_ver:
         try:
-            cleanup_tmp(CORE_BIN)
-            os.rename(backup, CORE_BIN)
+            cleanup_tmp(dest_bin)
+            if had_dest and os.path.isfile(backup):
+                os.rename(backup, dest_bin)
         except OSError:
             pass
-        cleanup_tmp(tmp_gz)
+        cleanup_tmp(tmp_archive)
+        if was_managed_running and CORE_MANAGER is not None:
+            CORE_MANAGER.start(wait_seconds=15)
         return {"ok": False, "message": "新内核无法运行（检测到 v%s），已回滚到原内核" % (verify or "?")}
-    cleanup_tmp(backup, tmp_gz, tmp_bin)
+    CORE_BIN = dest_bin
+    cleanup_tmp(backup, tmp_archive, tmp_bin)
 
     step(4, "重启内核进程…")
-    main_sh = find_main_script()
     hint = ""
-    if main_sh:
-        try:
-            subprocess.Popen(["bash", main_sh, "restart"],
-                             stdout=open(os.path.join(DATA_DIR, "mihomo.log"), "a"),
-                             stderr=subprocess.STDOUT, cwd=APP_DIR)
-            hint = "内核已重启"
-            if not _wait_core_ready(new_ver, 45):
-                hint = "内核已重启，但状态 API 尚未就绪（稍后刷新状态页）"
-        except Exception as e:
-            hint = "已替换二进制，但自动重启失败（%s），请在应用中心重启" % e
+    if CORE_MANAGER is not None:
+        ok_start, start_msg = CORE_MANAGER.start(wait_seconds=20)
+        hint = "内核已重启" if ok_start else ("重启失败: %s" % start_msg)
+        if ok_start and not _wait_core_ready(new_ver, 30):
+            hint = "内核已重启，但状态 API 尚未就绪（稍后刷新状态页）"
     else:
-        hint = "已替换二进制，请在应用中心重启应用后生效"
+        main_sh = find_main_script()
+        if main_sh:
+            try:
+                subprocess.Popen(["bash", main_sh, "restart"],
+                                 stdout=open(os.path.join(DATA_DIR, "mihomo.log"), "a"),
+                                 stderr=subprocess.STDOUT, cwd=APP_DIR)
+                hint = "内核已重启"
+                if not _wait_core_ready(new_ver, 45):
+                    hint = "内核已重启，但状态 API 尚未就绪（稍后刷新状态页）"
+            except Exception as e:
+                hint = "已替换二进制，但自动重启失败（%s），请重启应用" % e
+        else:
+            hint = "已替换二进制，请重启应用后生效"
 
     return {"ok": True, "message": "v%s → v%s 更新完成（%s，%s）%s" % (
         cur or "?", new_ver, rel["arch"], _human(nbytes), hint), "version": new_ver}
@@ -1274,6 +1293,8 @@ def panel_seed_dir():
               os.path.join(APP_DIR, "target", "panel-dist"),
               os.path.join(parent, "panel-dist"),
               os.path.join(parent, "target", "panel-dist")]
+    for fd in core_manager._frozen_search_dirs():
+        cands.append(os.path.join(fd, "panel-dist"))
     for cand in cands:
         if cand and os.path.isfile(os.path.join(cand, "index.html")):
             return cand
@@ -1800,16 +1821,22 @@ def _restart_core_and_wait(seconds=45):
     want = api_version()
     ok, msg = clash_api_strict("/restart", "POST", timeout=10)
     if not ok:
-        main_sh = find_main_script()
-        if not main_sh:
-            return (False, False, "无法重启内核（/restart 不可用：%s；也未找到 cmd/main）" % msg)
-        try:
-            subprocess.Popen(["bash", main_sh, "restart"],
-                             stdout=open(os.path.join(DATA_DIR, "mihomo.log"), "a"),
-                             stderr=subprocess.STDOUT, cwd=APP_DIR)
-            msg = "已通过 cmd/main restart 重启"
-        except Exception as e:
-            return (False, False, "重启内核失败: %s" % e)
+        if CORE_MANAGER is not None:
+            ok_r, rmsg = CORE_MANAGER.restart(wait_seconds=min(20, seconds))
+            if not ok_r:
+                return (False, False, rmsg)
+            msg = "已重启托管内核"
+        else:
+            main_sh = find_main_script()
+            if not main_sh:
+                return (False, False, "无法重启内核（/restart 不可用：%s；也未找到 cmd/main）" % msg)
+            try:
+                subprocess.Popen(["bash", main_sh, "restart"],
+                                 stdout=open(os.path.join(DATA_DIR, "mihomo.log"), "a"),
+                                 stderr=subprocess.STDOUT, cwd=APP_DIR)
+                msg = "已通过 cmd/main restart 重启"
+            except Exception as e:
+                return (False, False, "重启内核失败: %s" % e)
     else:
         msg = "内核已自重启"
     api_ok = False
@@ -2020,6 +2047,41 @@ def apply_custom_rules(action, items):
              "reloaded": rok, "reload_message": "" if rok else rmsg}, 200)
 
 
+def _mask_url(url):
+    """在带 API_KEY 且未鉴权的响应中遮蔽订阅 URL 里的敏感 query/token。"""
+    if not url:
+        return ""
+    sp = urllib.parse.urlsplit(url)
+    if sp.query:
+        return "%s://%s%s?***" % (sp.scheme, sp.netloc, sp.path)
+    return "%s://%s%s" % (sp.scheme, sp.netloc, sp.path[:16] + ("…" if len(sp.path) > 16 else ""))
+
+
+def save_subscription_url(url, name=""):
+    """校验并原子写入 subscription_url，返回 (ok, message, clean_name, clean_url)。"""
+    clean_url = re.sub(r"\s+", "", (url or "").replace("\r", ""))
+    if not clean_url:
+        return (False, "订阅链接不能为空", "", "")
+    if not re.match(r"^https?://", clean_url, re.I):
+        return (False, "订阅链接必须以 http:// 或 https:// 开头", "", "")
+    if len(clean_url) > 2000:
+        return (False, "订阅链接过长（>2000 字符）", "", "")
+    clean_name = re.sub(r"[|\r\n]", "", (name or "").strip())[:40]
+    os.makedirs(DATA_DIR, exist_ok=True)
+    content = ("%s|%s" % (clean_name, clean_url)) if clean_name else clean_url
+    atomic_write(SUBSCRIPTION_PATH, content + "\n")
+    return (True, "已保存订阅配置", clean_name, clean_url)
+
+
+def clear_subscription_url():
+    try:
+        if os.path.isfile(SUBSCRIPTION_PATH):
+            os.remove(SUBSCRIPTION_PATH)
+    except OSError as e:
+        return (False, "清除订阅失败: %s" % e)
+    return (True, "已清除订阅配置")
+
+
 def status_payload():
     """状态页与 CLI 共用的状态快照。"""
     ver = clash_api("/version")
@@ -2084,12 +2146,19 @@ def status_payload():
         "panel_path": PANEL_PATH,
         "custom_rules": len(read_rules()),
         "core_binary": CORE_BIN or "",
+        "os": core_os(),
         "arch": core_arch(),
+        "host": LAN_IP,
         "data_dir": DATA_DIR,
         "proxy_port": int(PROXY_PORT),
         "api_port": int(API_PORT),
         "status_port": int(PORT),
         "config_test_skipped": SKIP_CONFIG_TEST,
+        "managed_core": CORE_MANAGER is not None,
+        "core_running": bool(CORE_MANAGER.is_running()) if CORE_MANAGER is not None else (ver is not None),
+        "install_channel": INSTALL_CHANNEL,
+        "allow_lan": ALLOW_LAN,
+        "system_proxy_supported": bool(ALLOW_SYS_PROXY and core_os() in ("windows", "darwin")),
         "tasks": tasks,
         "auth": bool(API_KEY),
         "time": int(time.time()),
@@ -2122,6 +2191,23 @@ PAGE = """<!doctype html>
   .down{background:#fdeaea;color:#d93025}
   .h{font-size:14px;font-weight:700;margin-bottom:10px}
   .meta-short{display:none}
+  /* ── 初始化 / 全平台引导卡片 ─────────────────── */
+  .init-card{border:1.5px solid #ffd7ad;background:linear-gradient(180deg,#fffaf5 0%,#fff 46%)}
+  .init-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
+  .init-title{font-size:15px;font-weight:700;color:#1a1a1a}
+  .init-badge{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:#fff1e6;color:@@BRAND@@}
+  .init-tip{font-size:12.5px;color:#5f6368;line-height:1.65;background:#fff8f0;border:1px solid #ffe4c4;border-radius:10px;padding:9px 11px;margin-bottom:10px}
+  .init-warn{font-size:12px;color:#8a4b00;background:#fff4d6;border:1px solid #f7d996;border-radius:8px;padding:7px 10px;margin-bottom:8px;line-height:1.5}
+  .init-err{font-size:12px;color:#d93025;margin-top:7px;min-height:16px}
+  .init-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap}
+  .env-pills{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+  .env-pill{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:600;background:#f4f5f7;color:#4b5563}
+  .env-pill.accent{background:#fff1e6;color:@@BRAND@@}
+  .env-line{font-size:12.5px;color:#555;line-height:1.7;margin-top:4px;word-break:break-all}
+  .env-line code{background:#f4f5f7;border-radius:4px;padding:1px 5px;font-size:11.5px}
+  .env-links{margin-top:8px;font-size:12px;color:#888}
+  .env-links a{color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer}
+  .env-links a:hover{text-decoration:underline}
   /* ── 自定义模态对话框 ───────────────────────────── */
   .mask{position:fixed;inset:0;background:rgba(15,17,20,.45);display:flex;align-items:center;justify-content:center;padding:20px;z-index:50;opacity:0;pointer-events:none;transition:opacity .18s ease}
   .mask.on{opacity:1;pointer-events:auto}
@@ -2156,6 +2242,17 @@ PAGE = """<!doctype html>
   .btn.primary{background:@@BRAND@@;color:#fff}
   .btn.danger{background:#d93025;color:#fff}
   .btn:focus-visible{outline:2px solid @@BRAND@@;outline-offset:2px}
+  .m-field{margin-top:10px}
+  .m-lbl{display:block;font-size:12px;color:#777;margin-bottom:4px;font-weight:600}
+  .m-inp{width:100%;padding:8px 10px;border:1px solid #dcdfe3;border-radius:8px;font-size:13px;outline:none;background:#fff;color:#1a1a1a}
+  .m-inp:focus{border-color:@@BRAND@@}
+  .r-list{max-height:220px;overflow-y:auto;border:1px solid #f0f0f0;border-radius:10px;padding:6px 10px;margin-top:10px}
+  .r-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid #f5f5f5;font-size:12.5px}
+  .r-item:last-child{border-bottom:none}
+  .r-item code{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .r-del{appearance:none;border:none;background:#fdeaea;color:#d93025;border-radius:6px;padding:2px 8px;font-size:11.5px;font-weight:600;cursor:pointer}
+  .r-add{display:flex;gap:8px;margin-top:10px}
+  .r-add .m-inp{flex:1}
   @media (max-width:600px){
     body{padding:16px}
     .wrap{width:90%;transform:translateY(-13%)}
@@ -2175,6 +2272,28 @@ PAGE = """<!doctype html>
 @@HINT@@
   <div class="brand">Mihomo <span>Core</span> <span class="ver" id="appVer">v@@APP_VERSION@@</span></div>
   <div class="sub">mihomo 内核代理服务 · mixed @@PROXY_PORT@@ · Clash API @@API_PORT@@ · 面板 @@API_PORT@@@@PANEL_PATH@@</div>
+  <div class="card init-card" id="initBanner" style="display:none">
+    <div class="init-head">
+      <div class="init-title" id="initTitle">首次使用 · 初始化订阅地址</div>
+      <span class="init-badge" id="initBadge">初始化引导</span>
+    </div>
+    <div class="init-tip" id="initEnvTip">填入 Clash / Mihomo YAML 订阅链接后，将自动校验配置并热重载生效；后续随时可更改或清除。</div>
+    <div class="init-warn" id="initAuthWarn" style="display:none">当前状态页已启用 API 密钥（<code>MIHOMO_STATUS_KEY</code>），请在浏览器地址后附加 <code>?key=你的密钥</code> 后再保存或修改订阅。</div>
+    <div class="m-field" style="margin-top:0">
+      <label class="m-lbl" for="initSubNameInp">订阅名称（可选）</label>
+      <input class="m-inp" id="initSubNameInp" placeholder="如：主订阅 / 机场A">
+    </div>
+    <div class="m-field">
+      <label class="m-lbl" for="initSubUrlInp">订阅链接（Clash / Mihomo YAML）</label>
+      <input class="m-inp" id="initSubUrlInp" placeholder="https://...">
+    </div>
+    <div class="init-err" id="initErr" style="display:none"></div>
+    <div class="init-actions">
+      <button type="button" class="btn ghost" id="initCancelBtn" style="display:none" onclick="exitSetup()">返回状态页</button>
+      <button type="button" class="btn danger" id="initClearBtn" style="display:none" onclick="clearInitSub()">清除订阅</button>
+      <button type="button" class="btn primary" id="initSaveBtn" onclick="saveInitSub()">保存并立即拉取</button>
+    </div>
+  </div>
   <div class="card">
     <div class="h">内核状态</div>
     <div class="row"><span class="k">Clash API (:@@API_PORT@@)</span><span id="api" class="pill down">检测中…</span></div>
@@ -2183,8 +2302,21 @@ PAGE = """<!doctype html>
     <div class="row"><span class="k">模式</span><span id="mode" class="v">—</span></div>
     <div class="row"><span class="k">节点数</span><span id="nodes" class="v">—</span></div>
     <div class="row"><span class="k">规则数</span><span id="rules" class="v">—</span></div>
-    <div class="row"><span class="k">订阅</span><span id="subs" class="v click" title="点击手动获取订阅">未配置</span></div>
+    <div class="row"><span class="k">自定义规则</span><span id="customRules" class="v click" style="color:@@BRAND@@" title="点击查看或管理自定义规则">0 条</span></div>
+    <div class="row"><span class="k">订阅</span><span id="subs" class="v click" title="点击配置或更新订阅">未配置</span></div>
+    <div class="row" id="sysProxyRow" style="display:none"><span class="k">系统代理</span><span id="sysProxy" class="v click" title="点击切换操作系统代理">检测中…</span></div>
     <div class="row"><span class="k">混合代理端口</span><span class="v">@@PROXY_PORT@@</span></div>
+  </div>
+  <div class="card" id="platformCard" style="padding:14px 18px">
+    <div class="h" style="margin-bottom:8px">全平台接入与使用提示</div>
+    <div class="env-pills" id="envPills"></div>
+    <div class="env-line" id="envProxyTip">正在读取当前平台运行配置…</div>
+    <div class="env-line" id="envChannelTip"></div>
+    <div class="env-links">
+      快捷操作：<a href="javascript:void(0)" onclick="openSetupView()">初始化 / 修改订阅地址</a> ·
+      <a href="javascript:void(0)" onclick="manageRules()">自定义规则</a> ·
+      <a href="javascript:void(0)" onclick="openPanel(event)">进入 MetaCubeXD</a>
+    </div>
   </div>
   <div class="card meta-tip" style="text-align:center;color:#888;font-size:13px;line-height:1.8">
     <span class="meta-full">面板已内置，<a href="javascript:void(0)" onclick="openPanel(event)" title="在当前窗口打开 MetaCubeXD 面板" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">MetaCubeXD</a>（与 API 同源，打开即连，无需填地址）<br>
@@ -2212,6 +2344,7 @@ var BASE_PATH = (location.pathname || '/').replace(/\\/(?:index\\.html|ui(?:\\/.
 var ORIGIN = location.origin || (location.protocol + '//' + location.host);
 var PANEL_URL = ORIGIN + BASE_PATH + PANEL_PATH + '?utm_v=@@PANEL_BTN_VER@@';
 var BRAND_COLOR = '@@BRAND@@';
+var SETUP_MODE = '@@SETUP_MODE@@' === '1';
 var API_KEY = new URLSearchParams(location.search).get('key') || '';
 
 /* ── 模态对话框核心 ───────────────────────────────
@@ -2559,12 +2692,341 @@ function updateSub(){
   });
 }
 
+async function editSubModal(curInfo){
+  var nameVal = (curInfo && curInfo.name) || '';
+  var urlVal = (curInfo && curInfo.url) || '';
+  var masked = !!(curInfo && curInfo.masked);
+  var isEdit = !!(curInfo && curInfo.configured);
+  var curHint = '';
+  if(isEdit && masked){
+    curHint = '<div class="init-warn">当前已启用 API 密钥且未携带 <code>?key=</code>，链接已脱敏显示（<code>' +
+      esc(urlVal) + '</code>）。请在地址栏加 <code>?key=你的密钥</code> 后编辑，或直接输入新链接替换。</div>';
+  } else if(isEdit && urlVal){
+    curHint = '<div class="m-note" style="margin-top:0;margin-bottom:6px">当前链接：<code>' + esc(urlVal) + '</code></div>';
+  }
+  var body = curHint +
+    '<div class="m-field"><label class="m-lbl" for="subNameInp">订阅名称（可选）</label>' +
+    '<input class="m-inp" id="subNameInp" placeholder="如：机场A" value="' + esc(nameVal) + '"></div>' +
+    '<div class="m-field"><label class="m-lbl" for="subUrlInp">' + (isEdit ? '新订阅链接（Clash / Mihomo YAML）' : '订阅链接（Clash / Mihomo YAML）') + '</label>' +
+    '<input class="m-inp" id="subUrlInp" placeholder="' + (masked ? '输入新的完整 https://... 链接以替换' : 'https://...') + '" value="' + esc(masked ? '' : urlVal) + '"></div>' +
+    '<div class="m-note">修改订阅会自动保留 <code>custom-rules.txt</code> 自定义规则；新配置须经内核校验通过才会替换正式配置。</div>';
+  var btns = [{label:'取消', value:'cancel', style:'ghost'}];
+  if(isEdit) btns.push({label:'清除订阅', value:'clear', style:'danger'});
+  btns.push({label:'保存并拉取', value:'save', style:'primary', focus:true});
+  var act = Modal.show({kind:'confirm', title:(isEdit ? '修改 / 更换订阅链接' : '初始化订阅链接'), body:body, buttons:btns});
+  setTimeout(function(){ var el = document.getElementById('subUrlInp'); if(el) el.focus(); }, 30);
+  var choice = await act.result;
+  if(choice === 'clear'){
+    var cr = await api('/api/subscription', 'POST', {action:'clear'});
+    await Modal.result(cr.ok ? '已清除' : '操作失败', '<div>' + esc(cr.message || '') + '</div>', !!cr.ok);
+    load();
+    return;
+  }
+  if(choice !== 'save') return;
+  var inpN = document.getElementById('subNameInp');
+  var inpU = document.getElementById('subUrlInp');
+  var n = inpN ? inpN.value.trim() : nameVal;
+  var u = inpU ? inpU.value.trim() : (masked ? '' : urlVal);
+  if(!u){
+    await Modal.result('保存订阅失败', '<div>请输入有效的 http:// 或 https:// 订阅链接</div>', false);
+    return;
+  }
+  var sr = await api('/api/subscription', 'POST', {action:'set', name:n, url:u});
+  if(!sr.ok){
+    await Modal.result('保存订阅失败', '<div>' + esc(sr.message || '链接格式有误') + '</div>', false);
+    return;
+  }
+  if(SETUP_MODE) SETUP_MODE = false;
+  updateSub();
+}
+
+function openSetupView(){
+  SETUP_MODE = true;
+  window._initHydrated = false;
+  load();
+  window.scrollTo({top: 0, behavior: 'smooth'});
+  setTimeout(function(){ var el = document.getElementById('initSubUrlInp'); if(el) el.focus(); }, 120);
+}
+
+function exitSetup(){
+  SETUP_MODE = false;
+  var b = document.getElementById('initBanner');
+  if(b) b.style.display = 'none';
+  if((location.pathname || '').match(/\\/(?:setup|init)\\/?$/)){
+    var qs = location.search || '';
+    try{ history.replaceState(null, '', BASE_PATH + '/' + qs); }catch(e){}
+  }
+}
+
+async function saveInitSub(){
+  var errEl = document.getElementById('initErr');
+  var nEl = document.getElementById('initSubNameInp');
+  var uEl = document.getElementById('initSubUrlInp');
+  var n = nEl ? nEl.value.trim() : '';
+  var u = uEl ? uEl.value.trim() : '';
+  if(!u || !/^https?:\\/\\//i.test(u)){
+    if(errEl){ errEl.textContent = '请输入以 http:// 或 https:// 开头的有效订阅链接'; errEl.style.display = ''; }
+    if(uEl) uEl.focus();
+    return;
+  }
+  if(errEl){ errEl.textContent = ''; errEl.style.display = 'none'; }
+  var sr = await api('/api/subscription', 'POST', {action:'set', name:n, url:u});
+  if(!sr.ok){
+    if(errEl){ errEl.textContent = sr.message || '保存订阅失败'; errEl.style.display = ''; }
+    return;
+  }
+  SETUP_MODE = false;
+  window._initHydrated = false;
+  updateSub();
+}
+
+async function clearInitSub(){
+  var yes = await Modal.confirm('清除当前订阅？',
+    '<div>清除后将删除已保存的订阅链接（不会立即破坏当前已缓存的运行配置）。</div>',
+    '确认清除', true);
+  if(!yes) return;
+  var cr = await api('/api/subscription', 'POST', {action:'clear'});
+  await Modal.result(cr.ok ? '已清除' : '操作失败', '<div>' + esc(cr.message || '') + '</div>', !!cr.ok);
+  window._initHydrated = false;
+  load();
+}
+
+function renderPlatformHints(d){
+  var ch = d.install_channel || 'fnos';
+  var chMap = {
+    desktop: '桌面轻量托盘',
+    docker: 'Docker 容器',
+    server: 'Linux 独立服务端',
+    pypi: 'PyPI CLI / 托盘',
+    homebrew: 'Homebrew 服务',
+    fnos: '飞牛 fnOS (.fpk)'
+  };
+  var chLabel = chMap[ch] || ch;
+  var osArch = (d.os || 'linux') + '/' + (d.arch || 'amd64');
+  var lanText = d.allow_lan ? '局域网开放 (0.0.0.0)' : '仅本机 (127.0.0.1)';
+  var pillsEl = document.getElementById('envPills');
+  if(pillsEl){
+    pillsEl.innerHTML =
+      '<span class="env-pill accent">' + esc(chLabel) + '</span>' +
+      '<span class="env-pill">' + esc(osArch) + '</span>' +
+      '<span class="env-pill">' + esc(lanText) + '</span>';
+  }
+  var proxyHost = d.allow_lan ? (d.host || HOST || '127.0.0.1') : '127.0.0.1';
+  var pEl = document.getElementById('envProxyTip');
+  if(pEl){
+    pEl.innerHTML = '代理接入：<code>http://' + esc(proxyHost) + ':' + esc(d.proxy_port || PROXY_PORT) +
+      '</code>（HTTP / SOCKS5 混合） · 数据目录：<code>' + esc(d.data_dir || '') + '</code>';
+  }
+  var cEl = document.getElementById('envChannelTip');
+  if(cEl){
+    var tip = '';
+    if(ch === 'desktop'){
+      tip = d.allow_lan
+        ? '提示：当前已开启局域网共享；右键系统托盘可一键开关操作系统代理、切换规则模式或恢复仅本机监听。'
+        : '提示：桌面端默认仅监听本机防局域网未鉴权暴露；可在系统托盘开启「系统代理」，或需要给手机/局域网设备代理时打开「允许局域网」。';
+    } else if(ch === 'docker'){
+      tip = '提示：容器更新或重建前请确保已挂载 <code>/data</code> 卷；可通过 <code>docker exec &lt;容器&gt; mihomoctl status --json</code> 或远程 CLI 自动化运维。';
+    } else if(ch === 'fnos'){
+      tip = '提示：桌面图标与 <code>:9092/ui/</code> 均走同源反代，局域网与 FN Connect 外网 HTTPS 打开即用；订阅修改与 App 设置实时互通。';
+    } else {
+      tip = '提示：支持通过 <code>mihomoctl doctor --json</code> 体检与自动化调度；如需外网/局域网防护建议设置 <code>MIHOMO_STATUS_KEY</code>。';
+    }
+    cEl.innerHTML = tip;
+  }
+}
+
+async function syncInitBanner(d){
+  var box = document.getElementById('initBanner');
+  if(!box) return;
+  var needShow = !d.subscription_configured || SETUP_MODE;
+  if(!needShow){
+    box.style.display = 'none';
+    window._initHydrated = false;
+    return;
+  }
+  box.style.display = '';
+  var tEl = document.getElementById('initTitle');
+  var bEl = document.getElementById('initBadge');
+  var tipEl = document.getElementById('initEnvTip');
+  var cancelBtn = document.getElementById('initCancelBtn');
+  var clearBtn = document.getElementById('initClearBtn');
+  var authWarn = document.getElementById('initAuthWarn');
+  if(tEl) tEl.textContent = d.subscription_configured ? '修改 / 更换订阅地址' : '首次使用 · 初始化订阅地址';
+  if(bEl) bEl.textContent = d.subscription_configured ? '随时可改' : '初始化引导';
+  if(cancelBtn) cancelBtn.style.display = d.subscription_configured ? '' : 'none';
+  if(clearBtn) clearBtn.style.display = d.subscription_configured ? '' : 'none';
+  var ch = d.install_channel || 'fnos';
+  if(tipEl){
+    if(ch === 'desktop'){
+      tipEl.innerHTML = '当前运行在<b>桌面轻量托盘</b>（默认仅监听 <code>127.0.0.1</code>）。填入 Clash / Mihomo 订阅链接保存并拉取后，点击「<b>MetaCubeXD</b>」选节点，并在托盘开启「<b>系统代理</b>」即可使用；修改订阅时自定义规则自动保留。';
+    } else if(ch === 'docker'){
+      tipEl.innerHTML = '当前运行在 <b>Docker 容器</b>（已开放局域网 <code>0.0.0.0</code>）。请确认宿主机已映射 <code>7890 / 9090 / 9092</code> 并持久化 <code>/data</code>；填入订阅后经内核校验通过才替换配置。';
+    } else if(ch === 'fnos'){
+      tipEl.innerHTML = '当前运行在<b>飞牛 fnOS</b>：可直接在此初始化或更新订阅（与「应用中心 → 应用设置」同步）；保存后自动适配局域网端口与自定义规则，失败不破坏原配置。';
+    } else {
+      tipEl.innerHTML = '填入 Clash / Mihomo YAML 订阅链接后，系统将自动校验 YAML、适配当前平台监听策略并注入 <code>custom-rules.txt</code> 自定义规则后热重载，失败自动回滚。';
+    }
+  }
+  var info = null;
+  if(!window._initHydrated){
+    try{ info = await api('/api/subscription'); }catch(e){}
+    if(info && info.ok){
+      var nEl = document.getElementById('initSubNameInp');
+      var uEl = document.getElementById('initSubUrlInp');
+      if(nEl && document.activeElement !== nEl) nEl.value = info.name || '';
+      if(uEl && document.activeElement !== uEl) uEl.value = info.masked ? '' : (info.url || '');
+      if(uEl && info.masked){
+        uEl.placeholder = '当前链接已脱敏（' + (info.url || '***') + '），请输入新链接替换';
+      }
+      if(authWarn) authWarn.style.display = (info.masked || (d.auth && !API_KEY)) ? '' : 'none';
+      window._initHydrated = true;
+    }
+  } else if(authWarn){
+    authWarn.style.display = (d.auth && !API_KEY) ? '' : 'none';
+  }
+}
+
+async function manageSub(){
+  if(BUSY.subscription) return;
+  var info = {configured:false, name:'', url:''};
+  try{ info = await api('/api/subscription'); }catch(e){}
+  if(!info.configured){
+    return editSubModal(info);
+  }
+  var pick = await Modal.show({
+    kind:'confirm',
+    title:'订阅管理',
+    body:'<div>当前订阅：<b>' + esc(info.name || '未命名') + '</b></div>' +
+      (info.url ? '<div class="m-note"><code>' + esc(info.url) + '</code></div>' : ''),
+    buttons:[
+      {label:'修改 / 清除', value:'edit', style:'ghost'},
+      {label:'取消', value:'cancel', style:'ghost'},
+      {label:'立即拉取更新', value:'update', style:'primary', focus:true}
+    ]
+  }).result;
+  if(pick === 'update') updateSub();
+  else if(pick === 'edit') editSubModal(info);
+}
+
+async function manageRules(){
+  var data = await api('/api/custom_rules');
+  var rules = (data && data.rules) || [];
+  function buildHtml(list){
+    var h = '<div class="m-note" style="margin-top:0">规则统一走 <code>💬 Ai平台</code> 策略组，订阅更新不会被覆盖。</div>' +
+      '<div class="r-add"><input class="m-inp" id="newRuleInp" placeholder="如：example.ai 或 DOMAIN-SUFFIX,example.com">' +
+      '<button type="button" class="btn primary" id="addRuleBtn">添加</button></div><div class="r-list" id="rulesListBox">';
+    if(!list.length){
+      h += '<div class="m-note" style="margin:8px 0">暂无自定义规则</div>';
+    } else {
+      for(var i=0;i<list.length;i++){
+        h += '<div class="r-item"><code>' + esc(list[i]) + '</code>' +
+          '<button type="button" class="r-del" data-rule="' + esc(list[i]) + '">删除</button></div>';
+      }
+    }
+    return h + '</div><div class="m-note" id="rulesStatusNote"></div>';
+  }
+  var dlg = Modal.show({
+    kind:'confirm', title:'自定义规则', body:buildHtml(rules),
+    buttons:[{label:'关闭', value:'close', style:'primary'}]
+  });
+  function bindEvents(){
+    var box = document.getElementById('mBody');
+    if(!box) return;
+    var addBtn = document.getElementById('addRuleBtn');
+    var inp = document.getElementById('newRuleInp');
+    var note = document.getElementById('rulesStatusNote');
+    async function doAdd(){
+      var val = inp ? inp.value.trim() : '';
+      if(!val) return;
+      var r = await api('/api/custom_rules', 'POST', {action:'add', rule:val});
+      if(r.ok){
+        var fresh = await api('/api/custom_rules');
+        dlg.swap({body:buildHtml((fresh && fresh.rules) || [])});
+        bindEvents();
+        load();
+      } else if(note){
+        note.textContent = r.message || '添加失败';
+      }
+    }
+    if(addBtn) addBtn.onclick = doAdd;
+    if(inp) inp.onkeydown = function(e){ if(e.key === 'Enter'){ e.preventDefault(); e.stopPropagation(); doAdd(); } };
+    var dels = box.querySelectorAll('.r-del');
+    for(var i=0;i<dels.length;i++){
+      dels[i].onclick = async function(){
+        var rule = this.getAttribute('data-rule');
+        var r = await api('/api/custom_rules', 'POST', {action:'remove', rule:rule});
+        if(r.ok){
+          var fresh = await api('/api/custom_rules');
+          dlg.swap({body:buildHtml((fresh && fresh.rules) || [])});
+          bindEvents();
+          load();
+        }
+      };
+    }
+  }
+  bindEvents();
+  await dlg.result;
+}
+
+async function toggleSysProxy(curEnabled){
+  var r = await api('/api/system_proxy', 'POST', {enable: !curEnabled});
+  if(!r.ok){
+    await Modal.result('系统代理设置失败', '<div>' + esc(r.message || '') + '</div>', false);
+  }
+  loadSysProxy();
+}
+
+async function loadSysProxy(){
+  var row = document.getElementById('sysProxyRow');
+  var el = document.getElementById('sysProxy');
+  if(!row || !el) return;
+  try{
+    var sp = await api('/api/system_proxy');
+    if(!sp.supported){ row.style.display = 'none'; return; }
+    row.style.display = '';
+    if(sp.enabled){
+      el.innerHTML = '<span style="color:#1a9e4e">已开启（' + esc(sp.server || '127.0.0.1:@@PROXY_PORT@@') + '）</span>';
+    } else {
+      el.innerHTML = '<span style="color:#999">未开启（点击开启）</span>';
+    }
+    el.onclick = function(){ toggleSysProxy(!!sp.enabled); };
+  }catch(e){}
+}
+
+async function coreControlModal(d){
+  if(!d || !d.managed_core) return;
+  var btns = [{label:'取消', value:'cancel', style:'ghost'}];
+  if(d.core_running){
+    btns.push({label:'停止内核', value:'stop', style:'danger'});
+    btns.push({label:'重启内核', value:'restart', style:'primary', focus:true});
+  } else {
+    btns.push({label:'启动内核', value:'start', style:'primary', focus:true});
+  }
+  var act = await Modal.show({
+    kind:'confirm', title:'内核进程控制',
+    body:'<div>当前状态：<b>' + (d.core_running ? '运行中' : '已停止') + '</b></div>',
+    buttons:btns
+  }).result;
+  if(act !== 'start' && act !== 'stop' && act !== 'restart') return;
+  var r = await api('/api/core/control', 'POST', {action:act});
+  await Modal.result(r.ok ? '操作完成' : '操作失败', '<div>' + esc(r.message || '') + '</div>', !!r.ok);
+  load();
+}
+
 async function load(){
   try{
     var d = await api('/api/status');
     var apiEl = document.getElementById('api');
     if(d.ok){ apiEl.textContent = '在线'; apiEl.className = 'pill ok'; }
     else { apiEl.textContent = '离线'; apiEl.className = 'pill down'; }
+    if(d.managed_core){
+      apiEl.style.cursor = 'pointer';
+      apiEl.title = '点击控制内核启停 / 重启';
+      apiEl.onclick = function(){ coreControlModal(d); };
+    } else {
+      apiEl.style.cursor = '';
+      apiEl.onclick = null;
+    }
 
     var tasks = d.tasks || {};
 
@@ -2598,17 +3060,22 @@ async function load(){
     document.getElementById('mode').textContent = d.mode || '—';
     document.getElementById('nodes').textContent = d.proxies == null ? '—' : d.proxies;
     document.getElementById('rules').textContent = d.rules == null ? '—' : d.rules;
+    var crEl = document.getElementById('customRules');
+    if(crEl){
+      crEl.textContent = (d.custom_rules == null ? 0 : d.custom_rules) + ' 条';
+      crEl.onclick = manageRules;
+    }
     var av = document.getElementById('appVer');
     if(av && d.app_version) av.textContent = 'v' + d.app_version;
 
-    // 订阅：未配置灰 / 有节点绿 / 无节点灰（可点击重试，首次自动获取）
+    // 订阅：未配置灰 / 有节点绿 / 无节点灰（点击可配置或手动更新，首次自动获取）
     var subsEl = document.getElementById('subs');
     if(BUSY.subscription || (tasks.subscription && tasks.subscription.running)){
       subsEl.textContent = '获取中…'; subsEl.onclick = null;
     } else {
       subsEl.style.cursor = 'pointer';
-      subsEl.onclick = updateSub;
-      subsEl.title = '点击手动获取订阅';
+      subsEl.onclick = manageSub;
+      subsEl.title = '点击配置或更新订阅';
       if(d.subscription_configured){
         var nm = d.subscription_name || '订阅配置', n = d.sub_proxies || 0;
         if(n > 0){
@@ -2619,10 +3086,14 @@ async function load(){
           if(!window._subAuto){ window._subAuto = true; setTimeout(updateSub, 400); }
         }
       } else {
-        subsEl.innerHTML = '<span style="color:#999">未配置</span>';
+        subsEl.innerHTML = '<span style="color:#999">未配置（点击配置）</span>';
         window._subAuto = true;
       }
     }
+    if(d.system_proxy_supported){ loadSysProxy(); }
+    else { var sr = document.getElementById('sysProxyRow'); if(sr) sr.style.display = 'none'; }
+    renderPlatformHints(d);
+    syncInitBanner(d);
   }catch(e){}
 }
 load(); setInterval(load, 5000);
@@ -2646,7 +3117,8 @@ def render_page(note=None):
            .replace("@@PROXY_PORT@@", str(PROXY_PORT))
            .replace("@@API_PORT@@", str(API_PORT))
            .replace("@@PANEL_PATH@@", PANEL_PATH)
-           .replace("@@PANEL_BTN_VER@@", _panel_home_tag()))
+           .replace("@@PANEL_BTN_VER@@", _panel_home_tag())
+           .replace("@@SETUP_MODE@@", "1" if note == "setup" else "0"))
     return out
 
 
@@ -2654,7 +3126,8 @@ def render_page(note=None):
 # HTTP 层
 # ─────────────────────────────────────────────────────────────────
 MUTATING = {"/api/update_subscription", "/api/update_core", "/api/update_panel",
-            "/api/custom_rules", "/api/config_test"}
+            "/api/custom_rules", "/api/config_test", "/api/subscription",
+            "/api/core/control", "/api/system_proxy", "/api/shutdown"}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -2794,6 +3267,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             rules = read_rules()
             self._json({"ok": True, "rules": rules, "count": len(rules),
                         "path": CUSTOM_RULES_PATH})
+        elif path == "/api/subscription":
+            name, url = read_subscription_url()
+            masked = bool(url and not self._authorized())
+            show_url = _mask_url(url) if masked else url
+            self._json({"ok": True, "configured": bool(url), "name": name, "url": show_url,
+                        "masked": masked})
+        elif path == "/api/system_proxy":
+            if not ALLOW_SYS_PROXY:
+                self._json({"ok": True, "supported": False, "enabled": False, "server": ""})
+            else:
+                self._safe(core_manager.get_system_proxy_status)
         elif path == "/api/panel_version":
             panel = panel_state()
             if panel["installed"]:
@@ -2811,6 +3295,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._safe(lambda: tail_log(n))
         elif path in ("/", "/index.html"):
             self._send(200, render_page(), "text/html; charset=utf-8")
+        elif path in ("/setup", "/init"):
+            self._send(200, render_page(note="setup"), "text/html; charset=utf-8")
         elif path == "/_api" or path.startswith("/_api/"):
             return self._handle_api()
         elif path == "/ui":
@@ -3143,6 +3629,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"ok": False, "message": perr}, 400)
                 return
             self._custom_rules(payload or {})
+        elif path == "/api/subscription":
+            payload, perr = self._json_body(raw)
+            if perr:
+                self._json({"ok": False, "message": perr}, 400)
+                return
+            self._handle_subscription(payload or {})
+        elif path == "/api/core/control":
+            payload, perr = self._json_body(raw)
+            if perr:
+                self._json({"ok": False, "message": perr}, 400)
+                return
+            self._handle_core_control(payload or {})
+        elif path == "/api/system_proxy":
+            payload, perr = self._json_body(raw)
+            if perr:
+                self._json({"ok": False, "message": perr}, 400)
+                return
+            if not ALLOW_SYS_PROXY:
+                self._json({"ok": False, "supported": False, "message": "当前平台未启用系统代理控制"}, 400)
+                return
+            en = bool((payload or {}).get("enable"))
+            host = (payload or {}).get("host") or "127.0.0.1"
+            self._safe(lambda: core_manager.set_system_proxy(en, int(PROXY_PORT), str(host)))
+        elif path == "/api/shutdown":
+            if os.environ.get("MIHOMO_ALLOW_SHUTDOWN") != "1":
+                self._json({"ok": False, "message": "未启用远程关闭"}, 403)
+                return
+            self._json({"ok": True, "message": "正在停止服务"})
+            def _stop_all():
+                time.sleep(0.15)
+                if CORE_MANAGER is not None:
+                    CORE_MANAGER.stop()
+                if _HTTPD_REF is not None:
+                    try:
+                        _HTTPD_REF.shutdown()
+                    except Exception:
+                        pass
+            threading.Thread(target=_stop_all, daemon=True).start()
         else:
             self._json({"ok": False, "message": "not found"}, 404)
 
@@ -3181,6 +3705,48 @@ class Handler(http.server.BaseHTTPRequestHandler):
             items = payload.get("rule") or ""
         result, code = apply_custom_rules(action, items)
         self._json(result, code)
+
+    def _handle_subscription(self, payload):
+        action = (payload.get("action") or "set").strip().lower()
+        if action == "clear":
+            ok, msg = clear_subscription_url()
+            self._json({"ok": ok, "message": msg}, 200 if ok else 500)
+            return
+        if action != "set":
+            self._json({"ok": False, "message": "未知 action：%s（set/clear）" % action}, 400)
+            return
+        ok, msg, cname, curl = save_subscription_url(payload.get("url", ""), payload.get("name", ""))
+        if not ok:
+            self._json({"ok": False, "message": msg}, 200)
+            return
+        if payload.get("apply"):
+            self._run_task(TASKS["subscription"], do_update_subscription, TASKS["subscription"])
+            return
+        self._json({"ok": True, "message": msg, "name": cname, "url": curl}, 200)
+
+    def _handle_core_control(self, payload):
+        action = (payload.get("action") or "").strip().lower()
+        if action not in ("start", "stop", "restart"):
+            self._json({"ok": False, "message": "未知 action：%s（start/stop/restart）" % action}, 400)
+            return
+        if CORE_MANAGER is not None:
+            if action == "start":
+                ok, msg = CORE_MANAGER.start(wait_seconds=15)
+            elif action == "stop":
+                ok, msg = CORE_MANAGER.stop()
+            else:
+                ok, msg = CORE_MANAGER.restart(wait_seconds=15)
+            self._json({"ok": ok, "message": msg, "running": CORE_MANAGER.is_running()}, 200)
+            return
+        main_sh = find_main_script()
+        if main_sh:
+            try:
+                p = subprocess.run(["bash", main_sh, action], capture_output=True, text=True, timeout=60)
+                self._json({"ok": p.returncode == 0, "message": (p.stdout or p.stderr or "已执行").strip()[:200]}, 200)
+            except Exception as e:
+                self._json({"ok": False, "message": "执行失败: %s" % e}, 200)
+            return
+        self._json({"ok": False, "message": "当前运行模式不支持直接启停内核"}, 400)
 
 
 def _ensure_provider_in_config():
@@ -3276,8 +3842,55 @@ def bootstrap_panel():
     return "；".join(notes)
 
 
-def main():
+def bootstrap_managed_core():
+    """在独立托管模式（Desktop / Docker / Linux Server）下初始化资产并拉起 mihomo 内核。"""
+    global CORE_MANAGER
+    core_manager.preseed_geo_files(APP_DIR, DATA_DIR)
+    if not panel_installed():
+        try:
+            seed_panel_files()
+        except Exception as e:
+            _log("seed_panel_files error: %s" % e)
+    try:
+        ensure_panel_home_button()
+    except Exception as e:
+        _log("ensure_panel_home_button error: %s" % e)
+
+    _name, sub_url = read_subscription_url()
+    if sub_url and not os.path.isfile(CONFIG_PATH):
+        res = do_update_subscription()
+        _log("managed startup sub update: %s" % res.get("message", ""))
+
+    if not os.path.isfile(CONFIG_PATH):
+        bind = "0.0.0.0" if ALLOW_LAN else "127.0.0.1"
+        cfg_txt = core_manager.minimal_config_yaml(
+            PROXY_PORT, API_PORT, bind_host=bind, allow_lan=ALLOW_LAN,
+            panel_url=panel_download_url()
+        )
+        atomic_write(CONFIG_PATH, cfg_txt)
+        _log("seeded minimal config.yaml (allow_lan=%s)" % ALLOW_LAN)
+
+    CORE_MANAGER = core_manager.CoreManager(
+        get_core_bin=lambda: CORE_BIN,
+        data_dir=DATA_DIR,
+        config_path=CONFIG_PATH,
+        log_path=LOG_PATH,
+        api_url=CLASH_API,
+        on_log=_log,
+    )
+    ok, msg = CORE_MANAGER.start(wait_seconds=15)
+    _log("managed core start: ok=%s %s" % (ok, msg))
+
+
+def main(argv=None):
+    global MANAGE_CORE, _HTTPD_REF
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--manage-core" in args:
+        MANAGE_CORE = True
+
     os.makedirs(DATA_DIR, exist_ok=True)
+    if MANAGE_CORE:
+        bootstrap_managed_core()
     note = bootstrap_panel()
     if note:
         try:
@@ -3285,12 +3898,30 @@ def main():
                 f.write("[%s] panel bootstrap: %s\n" % (time.strftime("%F %T"), note))
         except Exception:
             pass
-    httpd = Server(("0.0.0.0", PORT), Handler)
+    httpd = Server((BIND_HOST, PORT), Handler)
+    _HTTPD_REF = httpd
+
+    import signal
+
+    def _handle_sig(_signum, _frame):
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_sig)
+            except Exception:
+                pass
+
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if CORE_MANAGER is not None:
+            CORE_MANAGER.stop()
+        _HTTPD_REF = None
         try:
             httpd.server_close()
         except Exception:

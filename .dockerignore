@@ -1,0 +1,15 @@
+.git
+.github
+.selftest
+*.fpk
+*.tgz
+*.tar.gz
+*.log
+*.pid
+__pycache__
+*.pyc
+desktop/node_modules
+desktop/dist
+docs
+ICON.PNG
+ICON_256.PNG

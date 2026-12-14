@@ -1,0 +1,24 @@
+[Unit]
+Description=Mihomo Core Proxy & Status Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/mihomo-core
+Environment=PYTHONUNBUFFERED=1
+Environment=MIHOMO_DATA_DIR=/var/lib/mihomo-core
+Environment=MIHOMO_MANAGE_CORE=1
+Environment=MIHOMO_INSTALL_CHANNEL=server
+Environment=MIHOMO_BIND_HOST=0.0.0.0
+Environment=MIHOMO_ALLOW_LAN=1
+Environment=MIHOMO_PROXY_PORT=7890
+Environment=MIHOMO_API_PORT=9090
+Environment=MIHOMO_STATUS_PORT=9092
+ExecStart=/usr/bin/python3 /opt/mihomo-core/status_server.py --manage-core
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

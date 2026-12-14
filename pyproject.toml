@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mihomo-core"
+version = "2.0.0"
+description = "Cross-platform Mihomo (Clash Meta) core manager with built-in MetaCubeXD, status page, subscription & hot-update"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "techysy" }]
+requires-python = ">=3.8"
+keywords = ["mihomo", "clash", "proxy", "metacubexd", "fnos"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Topic :: Internet :: Proxy Servers",
+]
+dependencies = []
+
+[project.optional-dependencies]
+tray = ["pystray>=0.19.5", "Pillow>=10.0.0"]
+
+[project.urls]
+Homepage = "https://github.com/techysy/mihomo-core"
+Repository = "https://github.com/techysy/mihomo-core"
+Issues = "https://github.com/techysy/mihomo-core/issues"
+
+[project.scripts]
+mihomo-core = "mihomo_core.cli:main"
+mihomoctl = "mihomo_core.cli:ctl_main"
+
+[tool.setuptools.packages.find]
+include = ["mihomo_core*"]
+
+[tool.setuptools.package-data]
+mihomo_core = ["_vendor/*", "_vendor/**/*"]

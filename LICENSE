@@ -1,4 +1,4 @@
-Mihomo Core (mihomo-core-fnos) — fnOS 应用打包
+Mihomo Core (mihomo-core) — 全平台打包与服务管理
 
 =====================================================================
 第三方内核许可证
@@ -19,7 +19,7 @@ mihomo 采用 **GNU General Public License v3.0 (GPLv3)** 许可。
 本应用自身（打包脚本、状态页、配置）
 =====================================================================
 
-本项目（mihomo-core-fnos 的 manifest / cmd / status_server.py / config）
+本项目（mihomo-core 的打包脚本、status_server.py、mihomoctl、桌面托盘与配置）
 采用 MIT 许可证，见下方 MIT License 段落。
 
 MIT License

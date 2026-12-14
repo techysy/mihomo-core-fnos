@@ -1,0 +1,43 @@
+class MihomoCore < Formula
+  desc "Mihomo (Clash Meta) core manager with built-in MetaCubeXD, status page & hot-update"
+  homepage "https://github.com/techysy/mihomo-core"
+  url "https://github.com/techysy/mihomo-core/archive/refs/tags/v@@VERSION@@.tar.gz"
+  sha256 "@@SRC_SHA256@@"
+  license "MIT"
+
+  depends_on "mihomo"
+  depends_on "python@3.12"
+
+  def install
+    libexec.install "app/status_server.py", "app/core_manager.py", "app/mihomoctl", "app/GPL-3.0.txt"
+
+    (bin/"mihomo-core").write <<~EOS
+      #!/bin/bash
+      export MIHOMO_CORE_BIN="${MIHOMO_CORE_BIN:-#{Formula["mihomo"].opt_bin}/mihomo}"
+      export MIHOMO_MANAGE_CORE="${MIHOMO_MANAGE_CORE:-1}"
+      export MIHOMO_INSTALL_CHANNEL="${MIHOMO_INSTALL_CHANNEL:-homebrew}"
+      export MIHOMO_BIND_HOST="${MIHOMO_BIND_HOST:-127.0.0.1}"
+      export MIHOMO_ALLOW_LAN="${MIHOMO_ALLOW_LAN:-0}"
+      exec "#{Formula["python@3.12"].opt_bin}/python3" "#{libexec}/status_server.py" --manage-core "$@"
+    EOS
+
+    (bin/"mihomoctl").write <<~EOS
+      #!/bin/bash
+      export MIHOMO_CORE_BIN="${MIHOMO_CORE_BIN:-#{Formula["mihomo"].opt_bin}/mihomo}"
+      exec "#{Formula["python@3.12"].opt_bin}/python3" "#{libexec}/mihomoctl" "$@"
+    EOS
+  end
+
+  service do
+    run [opt_bin/"mihomo-core"]
+    keep_alive true
+    working_dir var
+    log_path var/"log/mihomo-core.log"
+    error_log_path var/"log/mihomo-core.log"
+  end
+
+  test do
+    output = shell_output("#{bin}/mihomoctl --help")
+    assert_match "mihomoctl", output
+  end
+end
