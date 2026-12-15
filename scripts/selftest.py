@@ -627,6 +627,11 @@ def panel_tests(rep, S, gh, data):
                   and "←" not in S.PANEL_HOME_JS
                   and "z-index:55" in S.PANEL_HOME_JS,
                   "svg + :hover + transition + 无字符箭头", "")
+        rep.check("浮钮支持拖拽移动与右键复位",
+                  "bindDrag" in S.PANEL_HOME_JS and "pointerdown" in S.PANEL_HOME_JS
+                  and "mihomo-core-home-pos" in S.PANEL_HOME_JS
+                  and "contextmenu" in S.PANEL_HOME_JS,
+                  "含拖拽与位置持久化", "")
         # 面板还没装（无 config.js）：安全跳过、不抛异常
         os.remove(cfgjs)
         c4, m4 = S.ensure_panel_home_button()
@@ -1014,6 +1019,25 @@ def test_engine(rep, tmp):
             rep.check("已有 rule-providers 块内注入 custom:",
                       re.search(r"(?m)^  custom:\n    type: file", prov4) is not None,
                       "两空格 custom + file 类型", prov4[:160])
+            rep.check("自动注入独立自定义规则策略组并引用既有组",
+                      ("RULE-SET,custom," + S.CUSTOM_RULE_GROUP) in out4
+                      and ("- name: '" + S.CUSTOM_RULE_GROUP + "'") in out4
+                      and "🐟 漏网之鱼" in out4.split("proxy-groups:", 1)[1],
+                      "含独立策略组与既有组引用", out4[out4.find("proxy-groups:"):][:240])
+            # 兼容旧版：历史 RULE-SET,custom,💬 Ai平台 自动迁移到独立组
+            legacy_cfg = ("proxies:\n  - name: a\nproxy-groups:\n  - name: 💬 Ai平台\n    type: select\n    proxies: [a]\n"
+                          "rules:\n  - RULE-SET,custom,💬 Ai平台\n  - MATCH,DIRECT\n")
+            legacy_out = S.inject_custom_rules(legacy_cfg)
+            rep.check("旧版 💬 Ai平台 规则自动迁移至独立自定义规则组",
+                      ("RULE-SET,custom," + S.CUSTOM_RULE_GROUP) in legacy_out
+                      and "RULE-SET,custom,💬 Ai平台" not in legacy_out
+                      and ("- name: '" + S.CUSTOM_RULE_GROUP + "'") in legacy_out)
+            # 流式 YAML 节点计数（- { name: ... }）不能误报 0 个节点
+            flow_yaml = ("proxies:\n"
+                         "  - { name: 节点A, type: ss, server: 1.1.1.1, port: 443 }\n"
+                         "  - {name: '节点B', type: vmess, server: 2.2.2.2, port: 443}\n"
+                         "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [节点A, 节点B]\n")
+            rep.eq("流式 proxies 节点计数正确", S.count_nodes(flow_yaml), 2)
             rep.check("custom 块带 path 单引号标量",
                       "path: '" in prov4[:400], "含 path: '<…>'", prov4[:200])
             rep.check("既有成员 Lan 未被挤掉", "  Lan:" in prov4, "Lan 仍在", prov4[:120])
@@ -1872,8 +1896,23 @@ def test_crossplatform(rep, tmp):
 
     # 5) 最小配置生成与 HTTP /api/subscription + 页面状态检查
     min_cfg = CM.minimal_config_yaml("7890", "9090", bind_host="127.0.0.1", allow_lan=False)
-    rep.check("最小配置含 external-ui 与 Ai 策略组",
-              "external-ui: ui" in min_cfg and "💬 Ai平台" in min_cfg and "127.0.0.1:9090" in min_cfg)
+    rep.check("最小配置含 external-ui 与自定义规则策略组",
+              "external-ui: ui" in min_cfg and "自定义规则" in min_cfg and "127.0.0.1:9090" in min_cfg)
+
+    # 5b) 系统代理外部代理区分与备份快照读写
+    ext_cls = CM._classify_sysproxy(True, "192.168.31.101:7890", expected_port=7890)
+    rep.check("外部 NAS 代理识别为 external 且非 is_ours",
+              ext_cls["enabled"] is True and ext_cls["external"] is True and ext_cls["is_ours"] is False)
+    our_cls = CM._classify_sysproxy(True, "127.0.0.1:7890", expected_port=7890,
+                                    backup={"enabled": True, "server": "192.168.31.101:7890"})
+    rep.check("本机代理识别为 is_ours 并携带备份来源",
+              our_cls["is_ours"] is True and our_cls["external"] is False
+              and our_cls["has_backup"] is True and our_cls["backup_server"] == "192.168.31.101:7890")
+    sp_dir = os.path.join(tmp, "sp_bak")
+    CM._save_sysproxy_backup({"platform": "windows", "enabled": True, "server": "192.168.31.101:7890"}, data_dir=sp_dir)
+    rep.eq("系统代理备份读写一致", (CM._load_sysproxy_backup(sp_dir) or {}).get("server"), "192.168.31.101:7890")
+    CM._remove_sysproxy_backup(sp_dir)
+    rep.check("清理系统代理备份成功", CM._load_sysproxy_backup(sp_dir) is None)
 
     hdata = os.path.join(tmp, "cp_http")
     os.makedirs(hdata, exist_ok=True)

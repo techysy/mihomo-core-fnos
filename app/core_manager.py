@@ -10,6 +10,7 @@
   - 桌面端系统代理读写（Windows WinINET / macOS networksetup）
 """
 import gzip
+import json
 import os
 import platform
 import shutil
@@ -251,10 +252,11 @@ def minimal_config_yaml(proxy_port, api_port, bind_host="127.0.0.1", allow_lan=F
         "external-ui-url: %s\n"
         "proxies: []\n"
         "proxy-groups:\n"
-        "  - name: \"💬 Ai平台\"\n"
+        "  - name: \"自定义规则\"\n"
         "    type: select\n"
         "    proxies:\n"
         "      - DIRECT\n"
+        "      - REJECT\n"
         "rules:\n"
         "  - MATCH,DIRECT\n"
     ) % (proxy_port, allow_lan_str, bind_host, bind_host, api_port, panel_url)
@@ -455,24 +457,125 @@ class CoreManager(object):
 
 # ─────────────────────────────────────────────────────────────────
 # 桌面系统代理控制（Windows WinINET / macOS networksetup）
+# 支持接管前自动备份外部代理（如局域网 NAS 代理），关闭或退出时自动恢复。
 # ─────────────────────────────────────────────────────────────────
-def get_system_proxy_status():
-    """查询当前操作系统代理开关状态。"""
+def _sysproxy_backup_path(data_dir=None):
+    d = data_dir or resolve_data_dir(__file__)
+    return os.path.join(d, "sysproxy_backup.json")
+
+
+def _load_sysproxy_backup(data_dir=None):
+    p = _sysproxy_backup_path(data_dir)
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            raw = json.load(f)
+        return raw if isinstance(raw, dict) else None
+    except Exception:
+        return None
+
+
+def _save_sysproxy_backup(snap, data_dir=None):
+    p = _sysproxy_backup_path(data_dir)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = "%s.tmp.%d" % (p, os.getpid())
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(snap, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
+
+
+def _remove_sysproxy_backup(data_dir=None):
+    p = _sysproxy_backup_path(data_dir)
+    try:
+        if os.path.isfile(p):
+            os.remove(p)
+    except OSError:
+        pass
+
+
+def _is_local_proxy_server(server, expected_port=7890):
+    """判断 ProxyServer 字符串是否指向本机监听端口。"""
+    s = (server or "").strip().lower()
+    if not s:
+        return False
+    port_str = str(int(expected_port))
+    targets = {"127.0.0.1:%s" % port_str, "localhost:%s" % port_str, "[::1]:%s" % port_str}
+    # Windows 支持分协议格式如 "http=127.0.0.1:7890;https=127.0.0.1:7890"
+    parts = [p.strip() for p in s.split(";") if p.strip()]
+    if not parts:
+        return False
+    vals = [p.split("=", 1)[1].strip() if "=" in p else p for p in parts]
+    return all(v in targets for v in vals)
+
+
+def _classify_sysproxy(enabled, server, expected_port=7890, auto_config_url="", backup=None):
+    enabled = bool(enabled)
+    server = str(server or "").strip()
+    pac = str(auto_config_url or "").strip()
+    is_ours = enabled and not pac and _is_local_proxy_server(server, expected_port)
+    external = (enabled and not is_ours) or bool(pac)
+    out = {
+        "enabled": enabled,
+        "server": server or (pac if pac else ""),
+        "is_ours": is_ours,
+        "external": external,
+    }
+    if pac:
+        out["auto_config_url"] = pac
+    if isinstance(backup, dict):
+        out["has_backup"] = True
+        b_srv = backup.get("server") or backup.get("auto_config_url") or ""
+        out["backup_enabled"] = bool(backup.get("enabled") or backup.get("auto_config_url"))
+        out["backup_server"] = str(b_srv)
+    else:
+        out["has_backup"] = False
+        out["backup_enabled"] = False
+        out["backup_server"] = ""
+    return out
+
+
+def _win_read_internet_settings():
+    import winreg
+    key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+    out = {"enabled": False, "server": "", "override": "", "auto_config_url": ""}
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as k:
+        for reg_name, field, default in (
+            ("ProxyEnable", "enabled", 0),
+            ("ProxyServer", "server", ""),
+            ("ProxyOverride", "override", ""),
+            ("AutoConfigURL", "auto_config_url", ""),
+        ):
+            try:
+                val, _ = winreg.QueryValueEx(k, reg_name)
+                out[field] = bool(val) if field == "enabled" else str(val or "")
+            except FileNotFoundError:
+                out[field] = bool(default) if field == "enabled" else default
+    return out
+
+
+def _win_refresh_proxy():
+    import ctypes
+    wininet = ctypes.windll.wininet
+    wininet.InternetSetOptionW(0, 39, 0, 0)  # INTERNET_OPTION_SETTINGS_CHANGED
+    wininet.InternetSetOptionW(0, 37, 0, 0)  # INTERNET_OPTION_REFRESH
+
+
+def get_system_proxy_status(expected_port=7890, data_dir=None):
+    """查询当前操作系统代理开关状态，区分本机代理与外部既有代理。"""
+    backup = _load_sysproxy_backup(data_dir)
     if os.name == "nt":
         try:
-            import winreg
-            key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as k:
-                try:
-                    enabled, _ = winreg.QueryValueEx(k, "ProxyEnable")
-                except FileNotFoundError:
-                    enabled = 0
-                try:
-                    server, _ = winreg.QueryValueEx(k, "ProxyServer")
-                except FileNotFoundError:
-                    server = ""
-            return {"ok": True, "supported": True, "platform": "windows",
-                    "enabled": bool(enabled), "server": str(server or "")}
+            cur = _win_read_internet_settings()
+            res = _classify_sysproxy(
+                cur["enabled"], cur["server"], expected_port=expected_port,
+                auto_config_url=cur["auto_config_url"], backup=backup,
+            )
+            res.update({"ok": True, "supported": True, "platform": "windows"})
+            return res
         except Exception as e:
             return {"ok": False, "supported": True, "platform": "windows", "message": str(e)}
 
@@ -480,8 +583,9 @@ def get_system_proxy_status():
         try:
             svcs = _mac_active_services()
             if not svcs:
-                return {"ok": True, "supported": True, "platform": "darwin",
-                        "enabled": False, "server": ""}
+                res = _classify_sysproxy(False, "", expected_port=expected_port, backup=backup)
+                res.update({"ok": True, "supported": True, "platform": "darwin"})
+                return res
             out = subprocess.run(["networksetup", "-getwebproxy", svcs[0]],
                                  capture_output=True, text=True, timeout=5).stdout or ""
             enabled = "Enabled: Yes" in out
@@ -493,12 +597,15 @@ def get_system_proxy_status():
                 elif ln.startswith("Port:"):
                     port = ln.split(":", 1)[1].strip()
             server = ("%s:%s" % (host, port)) if (host and port and port != "0") else ""
-            return {"ok": True, "supported": True, "platform": "darwin",
-                    "enabled": enabled, "server": server, "services": svcs}
+            res = _classify_sysproxy(enabled, server, expected_port=expected_port, backup=backup)
+            res.update({"ok": True, "supported": True, "platform": "darwin", "services": svcs})
+            return res
         except Exception as e:
             return {"ok": False, "supported": True, "platform": "darwin", "message": str(e)}
 
-    return {"ok": True, "supported": False, "platform": core_os(), "enabled": False, "server": "",
+    return {"ok": True, "supported": False, "platform": core_os(), "enabled": False,
+            "server": "", "is_ours": False, "external": False,
+            "has_backup": False, "backup_enabled": False, "backup_server": "",
             "message": "当前平台暂不支持自动切换系统代理"}
 
 
@@ -514,17 +621,48 @@ def _mac_active_services():
     return svcs
 
 
-def set_system_proxy(enable, proxy_port=7890, host="127.0.0.1"):
-    """开启或关闭桌面系统代理。"""
+def _mac_read_service_snapshot(svc):
+    snap = {}
+    for kind, cmd in (("web", "-getwebproxy"), ("secure", "-getsecurewebproxy"),
+                      ("socks", "-getsocksfirewallproxy")):
+        out = subprocess.run(["networksetup", cmd, svc],
+                             capture_output=True, text=True, timeout=5).stdout or ""
+        en = "Enabled: Yes" in out
+        host = ""
+        port = ""
+        for ln in out.splitlines():
+            if ln.startswith("Server:"):
+                host = ln.split(":", 1)[1].strip()
+            elif ln.startswith("Port:"):
+                port = ln.split(":", 1)[1].strip()
+        snap[kind] = {"enabled": en, "host": host, "port": port}
+    return snap
+
+
+def set_system_proxy(enable, proxy_port=7890, host="127.0.0.1", data_dir=None, restore=True):
+    """开启或关闭桌面系统代理；接管外部代理前自动备份，关闭时自动恢复。"""
     enable = bool(enable)
     port = int(proxy_port)
     if os.name == "nt":
         try:
-            import ctypes
             import winreg
             key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
-                if enable:
+            if enable:
+                cur = _win_read_internet_settings()
+                cur_cls = _classify_sysproxy(
+                    cur["enabled"], cur["server"], expected_port=port,
+                    auto_config_url=cur["auto_config_url"],
+                )
+                if not cur_cls["is_ours"] and _load_sysproxy_backup(data_dir) is None:
+                    if cur["enabled"] or cur["server"] or cur["auto_config_url"] or cur["override"]:
+                        _save_sysproxy_backup({
+                            "platform": "windows",
+                            "enabled": bool(cur["enabled"]),
+                            "server": cur["server"],
+                            "override": cur["override"],
+                            "auto_config_url": cur["auto_config_url"],
+                        }, data_dir=data_dir)
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
                     winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, 1)
                     winreg.SetValueEx(k, "ProxyServer", 0, winreg.REG_SZ, "%s:%d" % (host, port))
                     winreg.SetValueEx(
@@ -533,12 +671,41 @@ def set_system_proxy(enable, proxy_port=7890, host="127.0.0.1"):
                         "172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;"
                         "172.30.*;172.31.*;192.168.*;<local>"
                     )
+                    try:
+                        winreg.DeleteValue(k, "AutoConfigURL")
+                    except FileNotFoundError:
+                        pass
+                _win_refresh_proxy()
+                backup = _load_sysproxy_backup(data_dir)
+                res = _classify_sysproxy(True, "%s:%d" % (host, port), expected_port=port, backup=backup)
+                res.update({"ok": True, "supported": True, "platform": "windows", "restored": False})
+                return res
+
+            backup = _load_sysproxy_backup(data_dir) if restore else None
+            restored = False
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
+                if isinstance(backup, dict) and backup.get("platform") == "windows":
+                    winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, 1 if backup.get("enabled") else 0)
+                    for reg_name, field in (("ProxyServer", "server"), ("ProxyOverride", "override"),
+                                            ("AutoConfigURL", "auto_config_url")):
+                        val = backup.get(field) or ""
+                        if val:
+                            winreg.SetValueEx(k, reg_name, 0, winreg.REG_SZ, str(val))
+                        else:
+                            try:
+                                winreg.DeleteValue(k, reg_name)
+                            except FileNotFoundError:
+                                pass
+                    restored = True
                 else:
                     winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, 0)
-            wininet = ctypes.windll.wininet
-            wininet.InternetSetOptionW(0, 39, 0, 0)  # INTERNET_OPTION_SETTINGS_CHANGED
-            wininet.InternetSetOptionW(0, 37, 0, 0)  # INTERNET_OPTION_REFRESH
-            return {"ok": True, "enabled": enable, "server": ("%s:%d" % (host, port)) if enable else ""}
+            _remove_sysproxy_backup(data_dir)
+            _win_refresh_proxy()
+            cur = _win_read_internet_settings()
+            res = _classify_sysproxy(cur["enabled"], cur["server"], expected_port=port,
+                                     auto_config_url=cur["auto_config_url"])
+            res.update({"ok": True, "supported": True, "platform": "windows", "restored": restored})
+            return res
         except Exception as e:
             return {"ok": False, "message": "设置 Windows 系统代理失败: %s" % e}
 
@@ -547,17 +714,56 @@ def set_system_proxy(enable, proxy_port=7890, host="127.0.0.1"):
             svcs = _mac_active_services()
             if not svcs:
                 return {"ok": False, "message": "未检测到可用的 macOS 网络服务"}
-            state = "on" if enable else "off"
-            for svc in svcs:
-                if enable:
+            if enable:
+                cur_status = get_system_proxy_status(expected_port=port, data_dir=data_dir)
+                if not cur_status.get("is_ours") and _load_sysproxy_backup(data_dir) is None:
+                    svc_snaps = {s: _mac_read_service_snapshot(s) for s in svcs}
+                    if any(v["enabled"] or v["host"] for sn in svc_snaps.values() for v in sn.values()):
+                        _save_sysproxy_backup({
+                            "platform": "darwin",
+                            "enabled": bool(cur_status.get("enabled")),
+                            "server": cur_status.get("server") or "",
+                            "services": svc_snaps,
+                        }, data_dir=data_dir)
+                for svc in svcs:
                     for cmd in ("-setwebproxy", "-setsecurewebproxy", "-setsocksfirewallproxy"):
                         subprocess.run(["networksetup", cmd, svc, host, str(port)],
                                        capture_output=True, text=True, timeout=5)
-                for cmd in ("-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"):
-                    subprocess.run(["networksetup", cmd, svc, state],
-                                   capture_output=True, text=True, timeout=5)
-            return {"ok": True, "enabled": enable, "server": ("%s:%d" % (host, port)) if enable else "",
-                    "services": svcs}
+                    for cmd in ("-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"):
+                        subprocess.run(["networksetup", cmd, svc, "on"],
+                                       capture_output=True, text=True, timeout=5)
+                backup = _load_sysproxy_backup(data_dir)
+                res = _classify_sysproxy(True, "%s:%d" % (host, port), expected_port=port, backup=backup)
+                res.update({"ok": True, "supported": True, "platform": "darwin", "services": svcs, "restored": False})
+                return res
+
+            backup = _load_sysproxy_backup(data_dir) if restore else None
+            restored = False
+            if isinstance(backup, dict) and backup.get("platform") == "darwin":
+                svc_snaps = backup.get("services") or {}
+                for svc in svcs:
+                    sn = svc_snaps.get(svc) or {}
+                    for kind, set_cmd, state_cmd in (
+                        ("web", "-setwebproxy", "-setwebproxystate"),
+                        ("secure", "-setsecurewebproxy", "-setsecurewebproxystate"),
+                        ("socks", "-setsocksfirewallproxy", "-setsocksfirewallproxystate"),
+                    ):
+                        info = sn.get(kind) or {}
+                        if info.get("host") and info.get("port") and str(info.get("port")) != "0":
+                            subprocess.run(["networksetup", set_cmd, svc, str(info["host"]), str(info["port"])],
+                                           capture_output=True, text=True, timeout=5)
+                        subprocess.run(["networksetup", state_cmd, svc, "on" if info.get("enabled") else "off"],
+                                       capture_output=True, text=True, timeout=5)
+                restored = True
+            else:
+                for svc in svcs:
+                    for cmd in ("-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"):
+                        subprocess.run(["networksetup", cmd, svc, "off"],
+                                       capture_output=True, text=True, timeout=5)
+            _remove_sysproxy_backup(data_dir)
+            cur_status = get_system_proxy_status(expected_port=port, data_dir=data_dir)
+            cur_status.update({"ok": True, "restored": restored})
+            return cur_status
         except Exception as e:
             return {"ok": False, "message": "设置 macOS 系统代理失败: %s" % e}
 

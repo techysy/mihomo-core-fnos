@@ -165,8 +165,7 @@ mihomoctl --remote http://<HOST>:9092 --key "<API_KEY>" status --json
 
 ## 自定义规则（不随订阅覆盖）
 
-自定义规则单独保存在 `<DATA_DIR>/custom-rules.txt`，每次拉取订阅后以 `type: file` 的 rule-provider 幂等注入，并在 `MATCH` 兜底规则前插入 `RULE-SET,custom,💬 Ai平台`：
-
+自定义规则单独保存在 `<DATA_DIR>/custom-rules.txt`，每次拉取订阅后以 `type: file` 的 rule-provider 幂等注入，并在 `proxy-groups` 中自动创建一个独立的 **`自定义规则`** 策略组（内含订阅既有策略组及 `DIRECT` / `REJECT`，可在 MetaCubeXD 面板中自由选择路由），在 `MATCH` 兜底规则前插入 `RULE-SET,custom,自定义规则`。
 - 可在状态页点击「自定义规则」弹窗增删，或通过 `mihomoctl rules add example.ai` / `POST /api/custom_rules`（详见 [CLI 与 API 文档](CLI-AND-API.md)）管理。
 - 每行一条规则（支持裸域名自动补 `DOMAIN-SUFFIX,`），例如：
   ```
@@ -197,8 +196,7 @@ ss -tln | grep -E ':9090|:7890|:9092'
 ## 已知限制
 
 - **默认不附带有效节点**：未配置订阅时仅生成最小配置，需先在 `/setup`、状态页、fnOS 应用设置或 `mihomoctl sub set` 填入 Clash / mihomo YAML 订阅链接（Base64 节点列表、HTML 登录页、JSON 会被拦截报错）。
-- **订阅更新会整份重写 `config.yaml`**：手工直接改 `config.yaml` 会在下次拉取订阅时被覆盖，需长期保留的规则请写进 `custom-rules.txt`。
-- **自定义规则依赖 `💬 Ai平台` 策略组**：订阅里若无同名 proxy-group，校验阶段会被 `mihomo -t` 拦下并保持原配置不变。
+- **订阅更新会整份重写 `config.yaml`**：手工直接改 `config.yaml` 会在下次拉取订阅时被覆盖，需长期保留的规则请写进 `custom-rules.txt`（默认统一归入独立 **`自定义规则`** 策略组，可通过 `MIHOMO_CUSTOM_RULE_GROUP` 环境变量修改组名）。
 - **端口配置**：默认固定为 `7890` / `9090` / `9092`，订阅拉取会按环境变量覆盖改写；如需修改请设置 `MIHOMO_PROXY_PORT` / `MIHOMO_API_PORT` / `MIHOMO_STATUS_PORT`（见 [CLI 与 API 文档](CLI-AND-API.md)）。
 - **安全与鉴权**：桌面端默认仅监听 `127.0.0.1`，服务端 / Docker / fnOS 默认监听 `0.0.0.0`。如需开放局域网或反向代理访问，建议设置 `MIHOMO_STATUS_KEY` 保护写操作，**切勿直接暴露到无鉴权公网**。
 - **热更新与包升级**：内核热更新需要能访问 GitHub（或通过 `MIHOMO_GITHUB_API` / `MIHOMO_GITHUB_BASE` 指定镜像），最后一步会重启内核中断几秒；面板更新不重启内核；升级安装包（`.fpk` / 安装器）会还原随包内核，热更新适合发版之间跟进上游。

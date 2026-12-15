@@ -69,6 +69,7 @@ class DesktopTrayApp(object):
         self._sys_proxy_enabled_by_us = False
         self._last_running = False
         self._last_ver = ""
+        self._last_sp = (False, "")
 
     def _apply_env(self):
         for k, v in tray_core.desktop_env_from_config(self.cfg, self.data_dir).items():
@@ -97,14 +98,15 @@ class DesktopTrayApp(object):
         self.server_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.server_thread.start()
         if self.cfg.get("auto_sys_proxy"):
-            res = core_manager.set_system_proxy(True, int(S.PROXY_PORT))
+            res = core_manager.set_system_proxy(True, int(S.PROXY_PORT), data_dir=self.data_dir)
             if res.get("ok"):
                 self._sys_proxy_enabled_by_us = True
 
     def stop_backend(self):
-        if self._sys_proxy_enabled_by_us:
+        sp = self._sys_proxy_status()
+        if self._sys_proxy_enabled_by_us or sp.get("is_ours"):
             try:
-                core_manager.set_system_proxy(False, int(self.S.PROXY_PORT))
+                core_manager.set_system_proxy(False, int(self.S.PROXY_PORT), data_dir=self.data_dir)
             except Exception:
                 pass
             self._sys_proxy_enabled_by_us = False
@@ -124,11 +126,16 @@ class DesktopTrayApp(object):
     def _core_ver(self):
         return self.S.api_version() or self.S.core_version()
 
-    def _sys_proxy_on(self):
+    def _sys_proxy_status(self):
         try:
-            return bool(core_manager.get_system_proxy_status().get("enabled"))
+            return core_manager.get_system_proxy_status(
+                expected_port=int(self.S.PROXY_PORT), data_dir=self.data_dir
+            )
         except Exception:
-            return False
+            return {}
+
+    def _sys_proxy_on(self):
+        return bool(self._sys_proxy_status().get("is_ours"))
 
     def _current_mode(self):
         cfg = self.S.clash_api("/configs", timeout=1.5) or {}
@@ -141,11 +148,14 @@ class DesktopTrayApp(object):
         tray_core.open_url(self.status_url)
 
     def _on_toggle_sys_proxy(self, icon, _item):
-        cur = self._sys_proxy_on()
-        res = core_manager.set_system_proxy(not cur, int(self.S.PROXY_PORT))
+        cur_ours = self._sys_proxy_on()
+        res = core_manager.set_system_proxy(
+            not cur_ours, int(self.S.PROXY_PORT), data_dir=self.data_dir
+        )
         if res.get("ok"):
-            self._sys_proxy_enabled_by_us = bool(res.get("enabled"))
-            self.cfg["auto_sys_proxy"] = bool(res.get("enabled"))
+            is_ours_now = bool(res.get("is_ours"))
+            self._sys_proxy_enabled_by_us = is_ours_now
+            self.cfg["auto_sys_proxy"] = is_ours_now
             tray_core.save_desktop_config(self.data_dir, self.cfg)
         self._refresh_menu(icon)
 
@@ -258,6 +268,15 @@ class DesktopTrayApp(object):
             else (self._t("status.runningNoVer") if running else self._t("status.stopped"))
         )
         cur_mode = self._current_mode() if running else ""
+        sp = self._sys_proxy_status()
+        if sp.get("external"):
+            sys_proxy_label = self._t("menu.sysProxyExternal", server=sp.get("server") or "external")
+        elif sp.get("is_ours") and sp.get("has_backup") and sp.get("backup_server"):
+            sys_proxy_label = self._t(
+                "menu.sysProxyRestore", port=self.S.PROXY_PORT, backup=sp.get("backup_server")
+            )
+        else:
+            sys_proxy_label = self._t("menu.sysProxy", port=self.S.PROXY_PORT)
 
         return Menu(
             Item(status_text, None, enabled=False),
@@ -265,7 +284,7 @@ class DesktopTrayApp(object):
             Item(self._t("menu.openStatus"), self._on_open_status),
             Menu.SEPARATOR,
             Item(
-                self._t("menu.sysProxy", port=self.S.PROXY_PORT),
+                sys_proxy_label,
                 self._on_toggle_sys_proxy,
                 checked=lambda _it: self._sys_proxy_on(),
             ),
@@ -322,9 +341,12 @@ class DesktopTrayApp(object):
                 break
             running = self._core_running()
             ver = self._core_ver() if running else ""
-            if running != self._last_running or ver != self._last_ver:
+            sp = self._sys_proxy_status()
+            sp_key = (bool(sp.get("is_ours")), str(sp.get("server") or ""))
+            if running != self._last_running or ver != self._last_ver or sp_key != self._last_sp:
                 self._last_running = running
                 self._last_ver = ver
+                self._last_sp = sp_key
                 self._refresh_menu(icon)
 
     def run(self, auto_open_setup=True):

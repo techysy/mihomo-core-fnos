@@ -523,14 +523,15 @@ def cmd_doctor(be, ui, args):
     # 5) 自定义规则依赖的策略组
     rules = (be.rules() or {}).get("rules") or []
     if rules:
-        has_group = ("💬 Ai平台" in cfg_text) if cfg_text else None
+        custom_group = (os.environ.get("MIHOMO_CUSTOM_RULE_GROUP") or "自定义规则").strip() or "自定义规则"
+        has_group = (custom_group in cfg_text) if cfg_text else None
         if has_group is False:
-            findings.append((L_WARN, "自定义规则", "%d 条，但配置里没有「💬 Ai平台」策略组" % len(rules),
-                             "订阅缺少同名 proxy-group 会导致配置加载失败"))
+            findings.append((L_WARN, "自定义规则", "%d 条，但配置里没有「%s」策略组" % (len(rules), custom_group),
+                             "运行 mihomoctl rules add 或重新拉取订阅会自动注入独立策略组"))
         else:
             detail = "%d 条" % len(rules)
             if has_group is None:
-                detail += "（未能读取配置确认策略组，请在 NAS 上跑本地模式）"
+                detail += "（未能读取配置确认策略组，请在本地模式运行）"
             findings.append((L_OK, "自定义规则", detail, ""))
 
     # 6) geo 数据（仅本地能查文件）
@@ -1019,9 +1020,13 @@ def cmd_sysproxy(be, ui, args):
     if be.local:
         cm = be.local.core_manager
         if act == "status":
-            res = cm.get_system_proxy_status()
+            res = cm.get_system_proxy_status(
+                expected_port=int(be.local.PROXY_PORT), data_dir=be.local.DATA_DIR
+            )
         else:
-            res = cm.set_system_proxy(act == "on", int(be.local.PROXY_PORT))
+            res = cm.set_system_proxy(
+                act == "on", int(be.local.PROXY_PORT), data_dir=be.local.DATA_DIR
+            )
     else:
         if act == "status":
             res = be._req("/api/system_proxy")
@@ -1033,10 +1038,14 @@ def cmd_sysproxy(be, ui, args):
     if not res.get("supported"):
         ui.say(ui.warn(res.get("message") or "当前平台不支持系统代理自动切换"))
         return EXIT_OK
-    if res.get("enabled"):
-        ui.say(ui.ok("系统代理已开启") + "  %s" % (res.get("server") or ""))
+    if res.get("is_ours"):
+        extra = ("（关闭将恢复 %s）" % res.get("backup_server")) if res.get("backup_server") else ""
+        ui.say(ui.ok("系统代理已开启") + "  %s%s" % (res.get("server") or "", extra))
+    elif res.get("external") or res.get("enabled"):
+        ui.say(ui.warn("外部系统代理生效中") + "  %s（运行 sysproxy on 可备份并接管）" % (res.get("server") or ""))
     else:
-        ui.say(ui.dim("系统代理未开启"))
+        msg = "系统代理已恢复为关闭" if res.get("restored") else "系统代理未开启"
+        ui.say(ui.dim(msg))
     if not res.get("ok", True):
         ui.say(ui.bad(res.get("message") or "操作失败"))
         return EXIT_FAIL

@@ -22,6 +22,7 @@
 """
 import gzip
 import hashlib
+import html
 import http.client
 import http.server
 import io
@@ -614,7 +615,9 @@ def transform_subscription(data):
 
 # 注入的自定义规则条目文本；缩进由 _block_item_indent 按块内既有项现算，
 # 不能写死两空格（订阅顶格写 rules 序列时会让 YAML 混用缩进报错）。
-RULE_SET_CUSTOM = "RULE-SET,custom,💬 Ai平台"
+CUSTOM_RULE_GROUP = (os.environ.get("MIHOMO_CUSTOM_RULE_GROUP") or "自定义规则").strip() or "自定义规则"
+RULE_SET_CUSTOM = "RULE-SET,custom," + CUSTOM_RULE_GROUP
+LEGACY_CUSTOM_RULE_GROUPS = ("💬 Ai平台",)
 CUSTOM_RULE_INDENT = "  "
 
 
@@ -664,16 +667,12 @@ def _url_host(host):
     return "[%s]" % h
 
 
-def _rules_block_range(lines):
-    """定位顶层 rules: 块的 [start, end) 行号；找不到返回 (None, None)。
-
-    序列项既可能是缩进的「  - xxx」，也可能与键同缩进顶格写「- xxx」
-    （YAML 都合法，Miaogic 就是顶格）：顶格的 `- ` 行属于本块，
-    顶格的「键:」行才是下一个顶层键。
-    """
+def _top_block_range(lines, key_name):
+    """定位顶层序列块 `key_name:` 的 [start, end) 行号；找不到返回 (None, None)。"""
+    pat = re.compile(r"^%s\s*:" % re.escape(key_name))
     start = None
     for i, ln in enumerate(lines):
-        if re.match(r"^rules\s*:", ln):
+        if pat.match(ln):
             start = i + 1
             break
     if start is None:
@@ -684,11 +683,16 @@ def _rules_block_range(lines):
         if ln.strip() == "" or ln.lstrip().startswith("#"):
             continue
         if ln[0] not in (" ", "\t"):      # 顶格行
-            if re.match(r"-(\s|$)", ln):  # 顶格序列项：仍属于 rules: 块
+            if re.match(r"-(\s|$)", ln):  # 顶格序列项：仍属于本块
                 continue
             end = j
             break
     return (start, end)
+
+
+def _rules_block_range(lines):
+    """定位顶层 rules: 块的 [start, end) 行号；找不到返回 (None, None)。"""
+    return _top_block_range(lines, "rules")
 
 
 def _block_item_indent(lines, start, end):
@@ -705,19 +709,83 @@ def _block_item_indent(lines, start, end):
     return "  "
 
 
+def _unquote_yaml_scalar(val):
+    s = (val or "").strip()
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1]
+    if " #" in s:
+        s = s.split(" #", 1)[0].strip()
+    return s
+
+
+def _custom_proxy_group_block(indent, targets):
+    lines = [
+        indent + "- name: " + _yaml_path(CUSTOM_RULE_GROUP),
+        indent + "  type: select",
+        indent + "  proxies:",
+    ]
+    for t in targets:
+        item = t if t in ("DIRECT", "REJECT") else _yaml_path(t)
+        lines.append(indent + "    - " + item)
+    return lines
+
+
+def _ensure_custom_proxy_group(data):
+    """确保 proxy-groups 中存在独立的「自定义规则」select 策略组（幂等）。"""
+    lines = data.split("\n")
+    # 兼容 proxy-groups: [] 空流式写法
+    for i, ln in enumerate(lines):
+        if re.match(r"^proxy-groups\s*:\s*\[\s*\]\s*(#.*)?$", ln):
+            lines[i] = "proxy-groups:"
+            break
+
+    start, end = _top_block_range(lines, "proxy-groups")
+    if start is None:
+        block = ["proxy-groups:"] + _custom_proxy_group_block("  ", ["DIRECT", "REJECT"])
+        insert_at = len(lines)
+        for anchor in ("rules", "rule-providers"):
+            a_start, _ = _top_block_range(lines, anchor)
+            if a_start is not None:
+                insert_at = a_start - 1
+                break
+        lines = lines[:insert_at] + block + lines[insert_at:]
+        return "\n".join(lines)
+
+    existing = []
+    for ln in lines[start:end]:
+        m = re.match(r"^\s*-\s*name\s*:\s*(.+)$", ln)
+        if not m:
+            m = re.match(r"^\s*-\s*\{[^}]*\bname\s*:\s*([^,}]+)", ln)
+        if m:
+            nm = _unquote_yaml_scalar(m.group(1))
+            if nm and nm not in existing:
+                existing.append(nm)
+
+    if CUSTOM_RULE_GROUP in existing:
+        return "\n".join(lines)
+
+    targets = [nm for nm in existing if nm != CUSTOM_RULE_GROUP]
+    for fallback in ("DIRECT", "REJECT"):
+        if fallback not in targets:
+            targets.append(fallback)
+    indent = _block_item_indent(lines, start, end)
+    block = _custom_proxy_group_block(indent, targets)
+    lines = lines[:start] + block + lines[start:]
+    return "\n".join(lines)
+
+
 def inject_custom_rules(data):
-    """把 custom-rules.txt 作为 type: file 的 rule-provider 注入配置文本（幂等）。
+    """把 custom-rules.txt 作为 type: file 的 rule-provider 注入配置文本，并确保独立「自定义规则」策略组（幂等）。
 
     只在 YAML 结构允许的位置插入列表项，并且**跟随块内既有项的缩进**：
       - 有 rules: 块 → 插到块内 MATCH 兜底之前（没有 MATCH 就插到块尾）
       - 没有 rules: 块 → 新建一个 rules: 块
     否则会产生「没有父键的列表项」，配置直接加载失败。
 
-    顺序与不变式：先确保 `custom:` rule-provider 就位，再插 RULE-SET 行——
-    内核按名字找 rule-set，provider 没注进去时 RULE-SET 会报
-    「rule set [custom] not found」（1.2.1 装机实测：provider 注入正则漏了
-    行尾冒号，真实订阅的 rule-providers: 永远匹配不上，配置过不了校验）。
-    provider 无法安全注入时，宁可整体不改，也绝不留悬空 RULE-SET。
+    顺序与不变式：先确保 `custom:` rule-provider 与 `CUSTOM_RULE_GROUP` 策略组就位，再插 RULE-SET 行——
+    内核按名字找 rule-set 与策略组，provider 无法安全注入时，宁可整体不改，也绝不留悬空 RULE-SET。
     """
     if not os.path.isfile(CUSTOM_RULES_PATH) or os.path.getsize(CUSTOM_RULES_PATH) == 0:
         return data
@@ -726,8 +794,18 @@ def inject_custom_rules(data):
         if provider_ok is None:
             _log("inject_custom_rules: 无法安全注入 custom rule-provider，跳过本次注入（原配置不变）")
             return data
-        data = provider_ok
+        data = _ensure_custom_proxy_group(provider_ok)
         lines = data.split("\n")
+        # 兼容旧版：把历史写死的 `RULE-SET,custom,💬 Ai平台` 升级到独立「自定义规则」组
+        upgraded = False
+        for i, ln in enumerate(lines):
+            for old_g in LEGACY_CUSTOM_RULE_GROUPS:
+                old_entry = "RULE-SET,custom," + old_g
+                if old_entry in ln and old_g != CUSTOM_RULE_GROUP:
+                    lines[i] = ln.replace(old_entry, RULE_SET_CUSTOM)
+                    upgraded = True
+        if upgraded:
+            data = "\n".join(lines)
         if "RULE-SET,custom" not in data:
             start, end = _rules_block_range(lines)
             if start is None:
@@ -814,20 +892,51 @@ def looks_like_clash_config(data):
     return bool(re.search(r"(?m)^(proxies|proxy-providers|proxy-groups):", data))
 
 
+_GROUP_OR_BUILTIN_TYPES = frozenset({
+    "Selector", "URLTest", "Fallback", "LoadBalance", "Relay",
+    "Direct", "Reject", "RejectDrop", "Compatible", "Pass",
+})
+
+
 def count_nodes(data):
-    """统计顶层 proxies: 段里的节点数（不含 proxy-groups）。"""
+    """统计顶层 proxies: 段里的节点数（兼容块式、流式 `{name: ...}` 与顶格项）。"""
     in_block = False
     n = 0
-    for ln in data.splitlines():
-        if ln.startswith("proxies:"):
-            in_block = True
+    for ln in (data or "").splitlines():
+        s = ln.strip()
+        if not in_block:
+            m_top = re.match(r"^proxies\s*:(.*)$", ln)
+            if m_top:
+                rest = m_top.group(1).strip()
+                if rest.startswith("[") and not rest.startswith("[]"):
+                    n += len(re.findall(r"\{\s*[^}]*?\bname\s*:", rest))
+                in_block = True
             continue
-        if in_block:
-            if ln and not ln[0].isspace() and not ln.lstrip().startswith("#"):
+        if ln and not ln[0].isspace() and not s.startswith("#"):
+            if not re.match(r"^-\s*", ln):
                 break
-            if re.match(r"^\s*-\s*name:", ln):
-                n += 1
+        if re.match(r"^\s*-\s*(?:\{\s*[^}]*?\b)?['\"]?name['\"]?\s*:", ln):
+            n += 1
     return n
+
+
+def _count_loaded_nodes_from_api(proxies_obj=None, providers_obj=None):
+    """当节点来自 proxy-providers 或难以静态计数的 YAML 写法时，回读 Clash API 实际节点数。"""
+    provs = providers_obj if providers_obj is not None else (clash_api("/providers/proxies") or {})
+    prov_total = 0
+    for prov in (provs.get("providers") or {}).values():
+        vt = prov.get("vehicleType", prov.get("vehicle-type", ""))
+        if vt in ("Compatible", "Direct"):
+            continue
+        prov_total += len(prov.get("proxies", []) or [])
+    if prov_total > 0:
+        return prov_total
+    prx = proxies_obj if proxies_obj is not None else (clash_api("/proxies") or {})
+    leaf = 0
+    for info in (prx.get("proxies") or {}).values():
+        if isinstance(info, dict) and info.get("type") not in _GROUP_OR_BUILTIN_TYPES:
+            leaf += 1
+    return leaf
 
 
 def do_update_subscription(task=None):
@@ -921,6 +1030,8 @@ def do_update_subscription(task=None):
 
     cleanup_tmp(backup)
     nodes = count_nodes(data)
+    if nodes == 0:
+        nodes = _count_loaded_nodes_from_api()
     msg = "订阅更新成功（%d 个节点）" % nodes
     if name:
         msg = "%s：%s" % (name, msg)
@@ -1384,13 +1495,15 @@ PANEL_HOME_JS = """%s
     'bottom:calc(20px + env(safe-area-inset-bottom,0px));z-index:2147483647;',
     'display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 14px 0 11px;',
     'border-radius:999px;font:500 13px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans",sans-serif;',
-    'letter-spacing:.2px;text-decoration:none;white-space:nowrap;cursor:pointer;',
+    'letter-spacing:.2px;text-decoration:none;white-space:nowrap;cursor:grab;user-select:none;touch-action:none;',
     'color:var(--color-base-content,#18181b);',
     'background:var(--color-base-100,#ffffff);',
     'border:1px solid rgba(128,128,128,.22);',
     'border-color:color-mix(in srgb,var(--color-base-content,#18181b) 16%%,transparent);',
     'box-shadow:0 4px 16px rgba(0,0,0,.12),0 1px 3px rgba(0,0,0,.08);',
     'transition:transform .18s ease,box-shadow .18s ease,background-color .18s ease,border-color .18s ease,color .18s ease;}',
+    '#mihomo-core-home[data-dragging="1"]{cursor:grabbing;transition:none;transform:scale(1.03);',
+    'box-shadow:0 10px 26px rgba(0,0,0,.22),0 2px 8px rgba(0,0,0,.12);}',
     '#mihomo-core-home:hover{',
     'background:var(--color-base-200,#f4f4f5);',
     'background:color-mix(in srgb,var(--color-primary,#605dff) 10%%,var(--color-base-200,#f4f4f5));',
@@ -1416,11 +1529,67 @@ PANEL_HOME_JS = """%s
     '.drawer-content > .flex-1 > .flex-1 > * > .overflow-y-auto{padding-bottom:68px;}}',
     '@media (prefers-reduced-motion:reduce){#mihomo-core-home,#mihomo-core-home svg{transition:none;}}'
   ].join('');
-  var rafId = 0, ro = null, roTarget = null;
+  var POS_KEY = 'mihomo-core-home-pos';
+  var rafId = 0, ro = null, roTarget = null, suppressClick = false;
+  function readSavedPos() {
+    try {
+      var raw = localStorage.getItem(POS_KEY);
+      if (!raw) return null;
+      var p = JSON.parse(raw);
+      if (p && typeof p.left === 'number' && typeof p.top === 'number') return p;
+    } catch (e) {}
+    return null;
+  }
+  function savePos(left, top) {
+    try { localStorage.setItem(POS_KEY, JSON.stringify({left: Math.round(left), top: Math.round(top)})); } catch (e) {}
+  }
+  function clearPos() {
+    try { localStorage.removeItem(POS_KEY); } catch (e) {}
+  }
+  function clampPos(a, left, top) {
+    var rect = a.getBoundingClientRect();
+    var w = rect.width || 90, h = rect.height || 34;
+    var maxL = Math.max(8, (window.innerWidth || 800) - w - 8);
+    var maxT = Math.max(8, (window.innerHeight || 600) - h - 8);
+    return {
+      left: Math.min(maxL, Math.max(8, left)),
+      top: Math.min(maxT, Math.max(8, top))
+    };
+  }
+  function applyCustomPos(a, left, top) {
+    var c = clampPos(a, left, top);
+    a.removeAttribute('data-place');
+    a.removeAttribute('data-compact');
+    a.setAttribute('data-dragged', '1');
+    a.style.left = Math.round(c.left) + 'px';
+    a.style.top = Math.round(c.top) + 'px';
+    a.style.right = 'auto';
+    a.style.bottom = 'auto';
+    return c;
+  }
+  function resetCustomPos(a) {
+    clearPos();
+    a.removeAttribute('data-dragged');
+    a.style.left = '';
+    a.style.top = '';
+    a.style.right = '';
+    a.style.bottom = '';
+    syncPlace();
+  }
   function syncPlace() {
     rafId = 0;
     var a = document.getElementById('mihomo-core-home');
     if (!a) return;
+    var saved = readSavedPos();
+    if (saved) {
+      applyCustomPos(a, saved.left, saved.top);
+      return;
+    }
+    a.removeAttribute('data-dragged');
+    a.style.left = '';
+    a.style.top = '';
+    a.style.right = '';
+    a.style.bottom = '';
     var hdr = document.querySelector('.drawer-content > header');
     var hr = hdr ? hdr.getBoundingClientRect() : null;
     if (hr && hr.height > 0) {
@@ -1448,6 +1617,59 @@ PANEL_HOME_JS = """%s
       a.removeAttribute('data-compact');
     }
   }
+  function bindDrag(a) {
+    var active = false, moved = false, startX = 0, startY = 0, baseL = 0, baseT = 0, pid = null;
+    a.addEventListener('pointerdown', function (e) {
+      if (e.button && e.button !== 0) return;
+      active = true; moved = false; pid = e.pointerId;
+      startX = e.clientX; startY = e.clientY;
+      var r = a.getBoundingClientRect();
+      baseL = r.left; baseT = r.top;
+      if (a.setPointerCapture && pid != null) { try { a.setPointerCapture(pid); } catch (ex) {} }
+    });
+    a.addEventListener('pointermove', function (e) {
+      if (!active) return;
+      var dx = e.clientX - startX, dy = e.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) > 5) {
+        moved = true;
+        a.setAttribute('data-dragging', '1');
+      }
+      if (moved) {
+        e.preventDefault();
+        applyCustomPos(a, baseL + dx, baseT + dy);
+      }
+    });
+    function finishDrag(e) {
+      if (!active) return;
+      active = false;
+      a.removeAttribute('data-dragging');
+      if (a.releasePointerCapture && pid != null) { try { a.releasePointerCapture(pid); } catch (ex) {} }
+      if (moved) {
+        suppressClick = true;
+        var c = applyCustomPos(a, baseL + (e.clientX - startX), baseT + (e.clientY - startY));
+        savePos(c.left, c.top);
+        setTimeout(function () { suppressClick = false; }, 120);
+      }
+    }
+    a.addEventListener('pointerup', finishDrag);
+    a.addEventListener('pointercancel', function () {
+      active = false;
+      a.removeAttribute('data-dragging');
+    });
+    a.addEventListener('click', function (e) {
+      if (suppressClick) {
+        e.preventDefault();
+        e.stopPropagation();
+        suppressClick = false;
+      }
+    });
+    a.addEventListener('contextmenu', function (e) {
+      if (readSavedPos() || a.getAttribute('data-dragged') === '1') {
+        e.preventDefault();
+        resetCustomPos(a);
+      }
+    });
+  }
   function scheduleSync() {
     if (!rafId && typeof requestAnimationFrame === 'function') {
       rafId = requestAnimationFrame(syncPlace);
@@ -1464,10 +1686,12 @@ PANEL_HOME_JS = """%s
     var a = document.createElement('a');
     a.id = 'mihomo-core-home';
     a.href = HOME;
-    a.title = 'Mihomo Core 状态页（内核 / 面板更新、订阅、自定义规则）';
+    a.draggable = false;
+    a.title = 'Mihomo Core 状态页（可拖拽移动位置，右键恢复默认停靠）';
     a.setAttribute('aria-label', '返回 Mihomo Core 状态页');
     a.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg><span>状态页</span>';
     document.body.appendChild(a);
+    bindDrag(a);
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(scheduleSync);
       ro.observe(document.documentElement);
@@ -2110,18 +2334,11 @@ def status_payload():
     if sub_configured and os.path.isfile(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, encoding="utf-8", errors="replace") as f:
-                text = f.read()
-            in_proxies = False
-            for ln in text.splitlines():
-                if ln.startswith("proxies:"):
-                    in_proxies = True
-                    continue
-                if in_proxies and ln.startswith("proxy-groups:"):
-                    break
-                if in_proxies and re.match(r"^\s*-\s*name:", ln):
-                    sub_proxies += 1
+                sub_proxies = count_nodes(f.read())
         except Exception:
             pass
+        if sub_proxies == 0:
+            sub_proxies = _count_loaded_nodes_from_api(proxies, providers)
 
     tasks = {}
     for k, t in TASKS.items():
@@ -2912,7 +3129,7 @@ async function manageRules(){
   var data = await api('/api/custom_rules');
   var rules = (data && data.rules) || [];
   function buildHtml(list){
-    var h = '<div class="m-note" style="margin-top:0">规则统一走 <code>💬 Ai平台</code> 策略组，订阅更新不会被覆盖。</div>' +
+    var h = '<div class="m-note" style="margin-top:0">规则统一走 <code>@@CUSTOM_RULE_GROUP@@</code> 独立策略组（可在 MetaCubeXD 面板自由切换直连或任意节点组），订阅更新不会被覆盖。</div>' +
       '<div class="r-add"><input class="m-inp" id="newRuleInp" placeholder="如：example.ai 或 DOMAIN-SUFFIX,example.com">' +
       '<button type="button" class="btn primary" id="addRuleBtn">添加</button></div><div class="r-list" id="rulesListBox">';
     if(!list.length){
@@ -2968,8 +3185,8 @@ async function manageRules(){
   await dlg.result;
 }
 
-async function toggleSysProxy(curEnabled){
-  var r = await api('/api/system_proxy', 'POST', {enable: !curEnabled});
+async function toggleSysProxy(enableTarget){
+  var r = await api('/api/system_proxy', 'POST', {enable: !!enableTarget});
   if(!r.ok){
     await Modal.result('系统代理设置失败', '<div>' + esc(r.message || '') + '</div>', false);
   }
@@ -2984,12 +3201,20 @@ async function loadSysProxy(){
     var sp = await api('/api/system_proxy');
     if(!sp.supported){ row.style.display = 'none'; return; }
     row.style.display = '';
-    if(sp.enabled){
-      el.innerHTML = '<span style="color:#1a9e4e">已开启（' + esc(sp.server || '127.0.0.1:@@PROXY_PORT@@') + '）</span>';
+    if(sp.is_ours){
+      var txt = '已开启（' + esc(sp.server || '127.0.0.1:@@PROXY_PORT@@') + '）';
+      if(sp.has_backup && sp.backup_server){
+        txt += ' · 关闭恢复 ' + esc(sp.backup_server);
+      }
+      el.innerHTML = '<span style="color:#1a9e4e">' + txt + '</span>';
+      el.onclick = function(){ toggleSysProxy(false); };
+    } else if(sp.external || sp.enabled){
+      el.innerHTML = '<span style="color:#d97706">外部代理生效中（' + esc(sp.server || '其他代理') + ' · 点击接管为本机 127.0.0.1:@@PROXY_PORT@@）</span>';
+      el.onclick = function(){ toggleSysProxy(true); };
     } else {
       el.innerHTML = '<span style="color:#999">未开启（点击开启）</span>';
+      el.onclick = function(){ toggleSysProxy(true); };
     }
-    el.onclick = function(){ toggleSysProxy(!!sp.enabled); };
   }catch(e){}
 }
 
@@ -3117,6 +3342,7 @@ def render_page(note=None):
            .replace("@@PROXY_PORT@@", str(PROXY_PORT))
            .replace("@@API_PORT@@", str(API_PORT))
            .replace("@@PANEL_PATH@@", PANEL_PATH)
+           .replace("@@CUSTOM_RULE_GROUP@@", html.escape(CUSTOM_RULE_GROUP))
            .replace("@@PANEL_BTN_VER@@", _panel_home_tag())
            .replace("@@SETUP_MODE@@", "1" if note == "setup" else "0"))
     return out
@@ -3275,9 +3501,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "masked": masked})
         elif path == "/api/system_proxy":
             if not ALLOW_SYS_PROXY:
-                self._json({"ok": True, "supported": False, "enabled": False, "server": ""})
+                self._json({"ok": True, "supported": False, "enabled": False, "server": "",
+                            "is_ours": False, "external": False})
             else:
-                self._safe(core_manager.get_system_proxy_status)
+                self._safe(lambda: core_manager.get_system_proxy_status(
+                    expected_port=int(PROXY_PORT), data_dir=DATA_DIR))
         elif path == "/api/panel_version":
             panel = panel_state()
             if panel["installed"]:
@@ -3651,7 +3879,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             en = bool((payload or {}).get("enable"))
             host = (payload or {}).get("host") or "127.0.0.1"
-            self._safe(lambda: core_manager.set_system_proxy(en, int(PROXY_PORT), str(host)))
+            restore = bool((payload or {}).get("restore", True))
+            self._safe(lambda: core_manager.set_system_proxy(
+                en, int(PROXY_PORT), str(host), data_dir=DATA_DIR, restore=restore))
         elif path == "/api/shutdown":
             if os.environ.get("MIHOMO_ALLOW_SHUTDOWN") != "1":
                 self._json({"ok": False, "message": "未启用远程关闭"}, 403)
