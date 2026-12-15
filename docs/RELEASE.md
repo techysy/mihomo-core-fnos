@@ -1,27 +1,63 @@
-# Mihomo Core 发布流程 (RELEASE)
+# Mihomo Core 构建与发版流程 (RELEASE)
 
-本文件记录 mihomo-core 的标准发版流程与踩坑经验，**每次发版必须按此执行**。
+本文件记录全平台 CI 发版流水线、本地构建与测试，以及早期 fnOS 手工打包排查经验。
 
 ---
 
-## 版本号规则
+## 版本号规范与 7 处同步
 
-- 格式：`1.0.x`（主.次.修订）
-- 每次**较大功能改动**升一版（如 1.0.3 → 1.0.4）
-
-### 版本单一来源（3 处必须同步）
+- 语义化版本：`X.Y.Z`（如 `2.0.0`），对应 Git tag `vX.Y.Z`。
+- `scripts/selftest.py --only packaging` 会校验以下 **7 处版本号完全一致**：
 
 | 文件 | 位置 | 说明 |
 |------|------|------|
-| `manifest` | `version = 1.0.x` | fnOS App Center 显示版本 |
-| `app/status_server.py` | `APP_VERSION = "1.0.x"` | 状态页显示版本 |
-| `cmd/main` | `APP_VERSION:-1.0.x` | 启动时传给状态页 |
-
-> ⚠️ 三处不一致会导致「App Center 显示 1.0.4，但状态页还是 v1.0.3」。
+| `manifest` | `version = X.Y.Z` | fnOS App Center 显示版本 |
+| `app/status_server.py` | `MIHOMO_APP_VERSION` 默认值 | 状态页 / API 显示版本 |
+| `cmd/main` | `MIHOMO_APP_VERSION:-X.Y.Z` | fnOS 启动脚本默认值 |
+| `pyproject.toml` | `version = "X.Y.Z"` | PyPI 包版本 |
+| `mihomo_core/__init__.py` | `__version__ = "X.Y.Z"` | Python 模块版本 |
+| `Dockerfile` | `MIHOMO_APP_VERSION=X.Y.Z` | 容器镜像默认版本 |
+| `desktop/installer.iss` | `AppVersion` 默认宏 | Windows Inno Setup 安装器版本 |
 
 ---
 
-## 完整发版流程
+## 全平台离线自测（提交前必跑）
+
+```bash
+python3 scripts/selftest.py            # 全部套件（engine / packaging / crossplatform）
+python3 scripts/selftest.py --only engine -v
+```
+
+离线运行、不联网：用假 GitHub / 假内核 / 假订阅源 / 假 Clash API 覆盖订阅改写、校验闸门、原子写盘与回滚、规则注入幂等、内核与面板热更新、`/ui/` 与 `/_api/` 同源反代、跨平台路径隔离、`mihomoctl` 退出码及版本号一致性。`.github/workflows/tests.yml` 在 Linux（x86/ARM）、Windows、macOS 四平台矩阵上运行同一套检查。
+
+---
+
+## 全平台 GitHub Actions 发版流水线
+
+推送 `v*` tag 会并行触发以下发版工作流（均支持 `workflow_dispatch` 手动触发）：
+
+| 工作流 | 产物 | 平台 |
+|---|---|---|
+| `build-desktop-win.yml` | `MihomoCore-Win-Setup-<ver>-x64.exe`、`MihomoCore-Win-Portable-<ver>-x64.exe`、`SHA256SUMS-desktop.txt` | Windows x64 |
+| `build-desktop-mac.yml` | `MihomoCore-Mac-Setup-<ver>-{arm64,x64}.dmg`、`SHA256SUMS-mac.txt` | macOS arm64 / x64 |
+| `build-server.yml` | `MihomoCore-Server-<ver>-linux-{amd64,arm64}.tar.gz`、`SHA256SUMS-server.txt` | Linux Server |
+| `build-fpk.yml` | `mihomo-core-<ver>-{x86,arm}.fpk`、`...-iframe-{x86,arm}.fpk` | 飞牛 fnOS |
+| `docker-publish.yml` | `ghcr.io/techysy/mihomo-core:{latest,<ver>}`（amd64 / arm64） | Docker GHCR |
+| `publish-pypi.yml` | `mihomo-core` wheel 与 sdist（需配置 `PYPI_PUBLISH=true` 或 `PYPI_API_TOKEN`） | PyPI |
+| `update-pkg-manifests.yml` | 渲染 Homebrew Formula 与 winget 清单产物（可推送至 `HOMEBREW_TAP_REPO`） | Homebrew / winget |
+
+### 本地构建速查
+
+- **桌面端**：Windows 运行 `desktop/build.ps1`，macOS 运行 `desktop/build.sh`（依赖 `desktop/requirements.txt` 与 `desktop/staging/` 下的 `mihomo` / `geo*` / `panel-dist`）。
+- **PyPI 包**：`python scripts/build-pypi.py && python -m twine check dist/*`。
+- **Docker**：`docker build -t mihomo-core:local .`（或 `docker compose up -d --build`）。
+- **fnOS `.fpk`**：准备 `app/mihomo`、`app/geoip.metadb`、`app/geosite.dat`、`app/panel-dist` 后，执行 `python3 scripts/gen_icon.py . && chmod +x cmd/* app/mihomoctl app/status_server.py && fnpack build -d .`（确保 `cmd/*`、`app/*.py`、`manifest` 为 **LF** 换行符）。
+
+---
+
+## 早期 NAS 手工打包与部署参考（fnOS）
+
+以下记录保留自 1.x 阶段 NAS 手工构建与排障经验：
 
 ### 1. 改版本号（3 处）
 ```bash

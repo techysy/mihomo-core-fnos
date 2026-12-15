@@ -1,13 +1,41 @@
-# Mihomo Core 使用说明
+# Mihomo Core 使用指南
 
-> 状态页 `http://<NAS-IP>:9092` · 代理端口 `7890` · Clash API `9090`
+> 状态页 `http://<HOST>:9092`（桌面版 `127.0.0.1:9092`）· 混合代理端口 `7890` · Clash API `9090`
 
-## 快速上手
+## 全平台快速上手
 
-1. **App Center 安装** mihomo-core，安装后自动启动（自启服务）
-2. 打开状态页确认 Clash API 显示「在线」
-3. 配置订阅（见下）或手动导入节点配置
-4. 局域网设备代理地址填 `http://<NAS-IP>:7890`
+### 桌面端（Windows / macOS）
+1. 从 [Releases](https://github.com/techysy/mihomo-core/releases/latest) 下载安装版 / 便携版 / `.dmg` 并运行，系统托盘出现 **Mihomo Core** 图标（macOS 若提示未签名，首次右键→打开即可）。
+2. 首次无订阅启动会自动弹出 `http://127.0.0.1:9092/setup`：填写订阅链接并保存拉取。
+3. 右键托盘可一键开关「系统代理」、切换「允许局域网」、切换 Rule/Global/Direct 模式、设置开机自启或打开内置 MetaCubeXD 面板。
+
+### Docker 容器部署
+```bash
+docker run -d \
+  --name mihomo-core \
+  --restart unless-stopped \
+  -p 7890:7890 -p 9090:9090 -p 9092:9092 \
+  -v ~/.mihomo-core:/data \
+  ghcr.io/techysy/mihomo-core:latest
+```
+启动后访问 `http://<HOST-IP>:9092/` 初始化订阅或访问 `/ui/` 打开面板（仓库根目录另附 `docker-compose.yml`）。
+
+### Linux Standalone Server / PyPI
+```bash
+# 方式 A：Releases 独立压缩包
+tar -xzf MihomoCore-Server-*-linux-amd64.tar.gz && cd mihomo-core-server-*
+./start.sh start
+
+# 方式 B：PyPI（含可选桌面托盘）
+pipx install "mihomo-core[tray]"
+mihomo-core            # 前台托管运行；或 mihomo-core tray 启动托盘
+```
+
+### 飞牛 fnOS
+1. 从 [Releases](https://github.com/techysy/mihomo-core/releases/latest) 下载对应架构 `.fpk`（`url` 或 `iframe` 版功能完全相同），在应用中心**手动安装**（安装时需同意 GPLv3 协议）
+2. 应用中心 → Mihomo Core →「应用设置」填写订阅（或打开状态页 `:9092/setup` 填写）
+3. 点击桌面 **Mihomo Core** 图标直达内置 MetaCubeXD 面板（经 `:9092/ui/` 同源反代，局域网与外网 HTTPS 通用）
+4. 局域网设备代理地址填 `<NAS-IP>:7890`（请勿填 `127.0.0.1`）
 
 ## 订阅初始化与修改（全平台适用）
 
@@ -117,9 +145,8 @@ mihomoctl --remote http://<HOST>:9092 --key "<API_KEY>" status --json
 1. **桌面图标直接进面板**（v1.2.3 起，v1.2.6 起同源反代兼容外网 HTTPS）：图标指向 `:9092/ui/`，内核已挂载面板时由状态页同源反代 `/ui/` 与 `/_api/`（局域网与外网 FN Connect / HTTPS 均可直接连接）；还没挂载时回落状态页并提示「点面板版本安装」，不会白屏。局域网浏览器也可直接访问 `http://<NAS-IP>:9090/ui/`
 2. 无需填写 API 地址 —— 打开即连
 3. 切换节点 / 测延迟 / 看连接均在面板操作
-4. **面板右下角「← 状态页」浮钮**回到状态页（`http://<NAS-IP>:9092`）：内核 / 面板热更新、订阅拉取、自定义规则都在状态页做。浏览器里访问 `:9092` 仍是状态页，底部高亮文字「MetaCubeXD」进面板
-4. 面板右下角有「← 主页」浮钮，点它返回状态页（fnOS 桌面窗口里跳过来也能回去，不需要独立的面板应用）
-4. 面板文件随安装包分发；点「面板版本」可检查并更新到上游最新版（下载 `compressed-dist.tgz`，校验通过才替换，原面板始终可回退）
+4. **面板「← 状态页」浮钮**回到维护页（`http://<HOST>:9092`）：内核 / 面板热更新、订阅拉取、自定义规则都在状态页做。浏览器里访问 `:9092` 仍是状态页，底部高亮文字「MetaCubeXD」进面板
+5. 面板文件随安装包分发；点「面板版本」可检查并更新到上游最新版（下载 `compressed-dist.tgz`，校验通过才替换，原面板始终可回退）
 
 > 首次挂上面板需要重启一次内核（`external-ui` 路由只在内核启动时注册，热重载不会补上）；之后更新面板只换静态文件，不重启、代理不中断。
 
@@ -135,6 +162,47 @@ mihomoctl --remote http://<HOST>:9092 --key "<API_KEY>" status --json
 | 提示「新配置校验未通过」 | 订阅内容有问题（缺策略组、节点字段不合法）；原配置未改动，可换订阅或调整规则 |
 | 提示「已有更新任务在进行中」 | 上一次更新还没结束，等它完成；卡住超过 10 分钟会自动回收 |
 | 端口被占用 / 残留进程 | `mihomoctl doctor` 指出占用者；**不要** `pkill -f mihomo`（会杀别的 Clash 实例），用 `lsof -i :9090` 精确定位 |
+
+## 自定义规则（不随订阅覆盖）
+
+自定义规则单独保存在 `<DATA_DIR>/custom-rules.txt`，每次拉取订阅后以 `type: file` 的 rule-provider 幂等注入，并在 `MATCH` 兜底规则前插入 `RULE-SET,custom,💬 Ai平台`：
+
+- 可在状态页点击「自定义规则」弹窗增删，或通过 `mihomoctl rules add example.ai` / `POST /api/custom_rules`（详见 [CLI 与 API 文档](CLI-AND-API.md)）管理。
+- 每行一条规则（支持裸域名自动补 `DOMAIN-SUFFIX,`），例如：
+  ```
+  DOMAIN-SUFFIX,ai
+  DOMAIN-SUFFIX,example.com
+  ```
+
+## 端口被占用 / 残留进程处理
+
+卸载 / 重装后提示端口被占用（9090 / 7890 / 9092）时，先尝试应用自己的清理逻辑（仅清理本应用目录的进程，不会误杀同机其他 mihomo / Clash 实例）：
+
+```bash
+# 飞牛 fnOS
+/vol*/@appcenter/mihomo-core/cmd/main stop
+# 全平台通用体检，指出是谁占着端口
+mihomoctl doctor
+```
+
+仍被占用时，用 `lsof` 精确定位 PID 并确认命令行属于本应用后再结束（**不要用 `pkill -f mihomo`**）：
+
+```bash
+lsof -i :9090 -i :7890 -i :9092
+ps -p <PID> -o args=
+kill -9 <PID>
+ss -tln | grep -E ':9090|:7890|:9092'
+```
+
+## 已知限制
+
+- **默认不附带有效节点**：未配置订阅时仅生成最小配置，需先在 `/setup`、状态页、fnOS 应用设置或 `mihomoctl sub set` 填入 Clash / mihomo YAML 订阅链接（Base64 节点列表、HTML 登录页、JSON 会被拦截报错）。
+- **订阅更新会整份重写 `config.yaml`**：手工直接改 `config.yaml` 会在下次拉取订阅时被覆盖，需长期保留的规则请写进 `custom-rules.txt`。
+- **自定义规则依赖 `💬 Ai平台` 策略组**：订阅里若无同名 proxy-group，校验阶段会被 `mihomo -t` 拦下并保持原配置不变。
+- **端口配置**：默认固定为 `7890` / `9090` / `9092`，订阅拉取会按环境变量覆盖改写；如需修改请设置 `MIHOMO_PROXY_PORT` / `MIHOMO_API_PORT` / `MIHOMO_STATUS_PORT`（见 [CLI 与 API 文档](CLI-AND-API.md)）。
+- **安全与鉴权**：桌面端默认仅监听 `127.0.0.1`，服务端 / Docker / fnOS 默认监听 `0.0.0.0`。如需开放局域网或反向代理访问，建议设置 `MIHOMO_STATUS_KEY` 保护写操作，**切勿直接暴露到无鉴权公网**。
+- **热更新与包升级**：内核热更新需要能访问 GitHub（或通过 `MIHOMO_GITHUB_API` / `MIHOMO_GITHUB_BASE` 指定镜像），最后一步会重启内核中断几秒；面板更新不重启内核；升级安装包（`.fpk` / 安装器）会还原随包内核，热更新适合发版之间跟进上游。
+- **`external-ui` 路由注册时机**：仅在内核启动时注册，首次挂载面板需重启内核一次，后续换面板静态文件无需重启。
 
 ## 数据目录
 
