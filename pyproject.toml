@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mihomo-core"
-version = "2.0.0"
+version = "2.1.0"
 description = "Cross-platform Mihomo (Clash Meta) core manager with built-in MetaCubeXD, status page, subscription & hot-update"
 readme = "README.md"
 license = "MIT"

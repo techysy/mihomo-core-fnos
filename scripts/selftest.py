@@ -629,9 +629,11 @@ def panel_tests(rep, S, gh, data):
                   "svg + :hover + transition + 无字符箭头", "")
         rep.check("浮钮支持拖拽移动与右键复位",
                   "bindDrag" in S.PANEL_HOME_JS and "pointerdown" in S.PANEL_HOME_JS
+                  and "mh-grip" in S.PANEL_HOME_JS
+                  and "dragstart" in S.PANEL_HOME_JS
                   and "mihomo-core-home-pos" in S.PANEL_HOME_JS
                   and "contextmenu" in S.PANEL_HOME_JS,
-                  "含拖拽与位置持久化", "")
+                  "含拖拽、抓手图标与位置持久化", "")
         # 面板还没装（无 config.js）：安全跳过、不抛异常
         os.remove(cfgjs)
         c4, m4 = S.ensure_panel_home_button()
@@ -1059,11 +1061,18 @@ def test_engine(rep, tmp):
             # 6) 规则规范化 / 增删
             rep.eq("裸域名补类型", S.normalize_rule("example.com")[0], "DOMAIN-SUFFIX,example.com")
             rep.eq("小写类型归一", S.normalize_rule("  ip-cidr,1.2.3.0/24,cf ")[0], "IP-CIDR,1.2.3.0/24,cf")
+            rep.eq("逗号多余空格归一", S.normalize_rule("DOMAIN-SUFFIX,  a.com ")[0], "DOMAIN-SUFFIX,a.com")
             rep.check("空规则被拒", S.normalize_rule("")[0] is None)
+            rep.check("缺少规则体被拒", S.normalize_rule("DOMAIN-SUFFIX,")[0] is None)
+            rep.check("非法 CIDR 被拒", S.normalize_rule("IP-CIDR,999.999.1.1/24")[0] is None)
+            rep.check("非法正则被拒", S.normalize_rule("DOMAIN-REGEX,[bad")[0] is None)
             rep.check("含换行被拒", S.normalize_rule("a\nb")[0] is None)
             rep.check("超长被拒", S.normalize_rule("d" * 500)[0] is None)
             res, code = S.apply_custom_rules("add", ["example.ai", "example.ai"])
             rep.check("批量添加去重", res.get("ok") and res.get("count") == 2, "count=2", str(res))
+            res_set, _ = S.apply_custom_rules("set", ["example.com", "example.com", "example.ai"])
+            rep.check("set 覆盖同步去重", res_set.get("ok") and res_set.get("count") == 2 and len(res_set.get("applied") or []) == 2,
+                      "count=2", str(res_set))
             res, code = S.apply_custom_rules("remove", ["example.ai"])
             rep.check("删除规则", res.get("ok") and res.get("count") == 1, "count=1", str(res))
             res, code = S.apply_custom_rules("frobnicate", ["x"])
@@ -1950,10 +1959,37 @@ def test_crossplatform(rep, tmp):
         code, d = hreq("/api/subscription", key_hdr=key)
         rep.check("带密钥 GET /api/subscription 返回完整 URL",
                   code == 200 and d.get("masked") is False and "secret123" in (d.get("url") or ""))
+        with urllib.request.urlopen("http://127.0.0.1:%d/" % port, timeout=10) as rhome:
+            home_html = rhome.read().decode("utf-8", "replace")
+            rep.check("主页对齐 CreditDaddy 家族语言、自适应布局、弹窗提示且保留底部入口",
+                      rhome.status == 200
+                      and 'id="platformCard"' not in home_html
+                      and "showPlatformHintsModal()" in home_html
+                      and "flex-direction:column" in home_html
+                      and "margin:auto 0" in home_html
+                      and "transform:translateY(-5%)" not in home_html
+                      and "transform:translateY(-13%)" not in home_html
+                      and "grid-template-columns:repeat(2" in home_html
+                      and 'data-theme="dark"' in home_html
+                      and 'data-theme="brutal"' in home_html
+                      and "mihomo-core-theme" in home_html
+                      and 'class="toolbar"' in home_html
+                      and 'class="sched-chip"' in home_html
+                      and 'id="hmenuPop"' in home_html
+                      and "https://github.com/techysy/mihomo-core" in home_html
+                      and "ruleTypeSel" in home_html
+                      and "RULE_PRESETS" in home_html
+                      and "rulesBulkTa" in home_html
+                      and ".btn:not(.primary):not(.danger)" in home_html
+                      and 'id="mihomo-core-panel"' not in home_html
+                      and "打开 MetaCubeXD" in home_html
+                      and "meta-tip" in home_html)
         with urllib.request.urlopen("http://127.0.0.1:%d/setup" % port, timeout=10) as rsetup:
             setup_html = rsetup.read().decode("utf-8", "replace")
-            rep.check("/setup 页面含订阅初始化与全平台提示卡片",
-                      rsetup.status == 200 and "initBanner" in setup_html and "platformCard" in setup_html
+            rep.check("/setup 页面含订阅初始化与全平台提示弹窗入口",
+                      rsetup.status == 200 and "initBanner" in setup_html
+                      and "showPlatformHintsModal" in setup_html
+                      and 'id="platformCard"' not in setup_html
                       and "var SETUP_MODE = '1' === '1'" in setup_html)
         code, d = hreq("/api/subscription", "POST", {"action": "clear"}, key_hdr=key)
         rep.check("清除订阅成功", code == 200 and d.get("ok") is True)

@@ -26,6 +26,7 @@ import html
 import http.client
 import http.server
 import io
+import ipaddress
 import json
 import os
 import platform
@@ -72,7 +73,7 @@ INSTALL_CHANNEL = (os.environ.get("MIHOMO_INSTALL_CHANNEL") or "").strip() or (
     "fnos" if "@appcenter" in os.path.abspath(__file__) else "standalone"
 )
 CLASH_API = os.environ.get("MIHOMO_CLASH_API", "http://127.0.0.1:%s" % API_PORT)
-APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "2.0.0")
+APP_VERSION = os.environ.get("MIHOMO_APP_VERSION", "2.1.0")
 # 可选：设置后所有「会改状态」的接口需要 X-Api-Key 请求头或 ?key= 查询参数
 API_KEY = os.environ.get("MIHOMO_STATUS_KEY", "").strip()
 # 跳过 `mihomo -t` 配置校验（校验本身不可用时逃生用，默认不跳过）
@@ -393,7 +394,9 @@ def clash_api_strict(path, method="GET", payload=None, timeout=10):
     except urllib.error.HTTPError as e:
         detail = ""
         try:
-            detail = e.read().decode("utf-8", "replace")[:200]
+            detail = e.read().decode("utf-8", "replace")[:200].strip()
+            if "<html" in detail.lower() or "<!doctype" in detail.lower():
+                detail = ""
         except Exception:
             pass
         return (False, "HTTP %s %s" % (e.code, detail or e.reason or ""))
@@ -546,12 +549,30 @@ def normalize_rule(raw):
     parts = rule.split(",", 1)
     first = parts[0].strip().upper()
     if first not in RULE_TYPES:
-        rule = "DOMAIN-SUFFIX," + rule
-    elif len(parts) > 1:
-        rule = first + "," + parts[1]      # 类型统一大写，参数原样保留
-    else:
-        rule = first
-    return (rule, None)
+        return ("DOMAIN-SUFFIX," + rule, None)
+    if first == "MATCH":
+        return ("MATCH" if len(parts) == 1 or not parts[1].strip()
+                else "MATCH," + ",".join(p.strip() for p in parts[1].split(",") if p.strip()), None)
+    if len(parts) < 2 or not parts[1].strip():
+        return (None, "规则缺少匹配内容（示例：%s,example.com）" % first)
+    segs = [p.strip() for p in parts[1].split(",") if p.strip()]
+    if not segs:
+        return (None, "规则缺少匹配内容")
+    val = segs[0]
+    if first in ("IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR"):
+        try:
+            ipaddress.ip_network(val, strict=False)
+        except ValueError:
+            return (None, "IP 网段格式有误：%s（示例：1.2.3.0/24）" % val)
+    elif first == "DOMAIN-REGEX":
+        try:
+            re.compile(val)
+        except re.error as e:
+            return (None, "正则表达式有误：%s" % e)
+    elif first in ("DST-PORT", "SRC-PORT"):
+        if not re.match(r"^\d+(?:[-/]\d+)*$", val):
+            return (None, "端口格式有误：%s（示例：443 或 8000-9000）" % val)
+    return (first + "," + ",".join(segs), None)
 
 
 def read_rules():
@@ -1510,15 +1531,18 @@ PANEL_HOME_JS = """%s
     'border-color:color-mix(in srgb,var(--color-primary,#605dff) 52%%,transparent);',
     'transform:translateY(-1px);',
     'box-shadow:0 6px 20px rgba(0,0,0,.16),0 2px 6px rgba(0,0,0,.08);}',
-    '#mihomo-core-home:hover svg{color:var(--color-primary,#605dff);transform:translateX(-2px);}',
+    '#mihomo-core-home:hover svg.mh-arrow{color:var(--color-primary,#605dff);transform:translateX(-2px);}',
+    '#mihomo-core-home:hover svg.mh-grip{color:var(--color-primary,#605dff);opacity:.85;}',
     '#mihomo-core-home:active{transform:translateY(0);box-shadow:0 2px 6px rgba(0,0,0,.10);}',
     '#mihomo-core-home:focus-visible{outline:2px solid var(--color-primary,#605dff);outline-offset:2px;}',
-    '#mihomo-core-home svg{width:16px;height:16px;flex:0 0 auto;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;transition:transform .18s ease,color .18s ease;}',
+    '#mihomo-core-home svg.mh-arrow{width:16px;height:16px;flex:0 0 auto;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;transition:transform .18s ease,color .18s ease;}',
+    '#mihomo-core-home svg.mh-grip{width:10px;height:14px;flex:0 0 auto;fill:currentColor;stroke:none;opacity:.45;margin-right:-1px;transition:opacity .18s ease,color .18s ease;}',
     '#mihomo-core-home[data-place="header"]{z-index:55;top:var(--mh-top,12px);bottom:auto;right:var(--mh-right,92px);',
     'height:32px;padding:0 11px 0 9px;border-radius:8px;font-size:12.5px;gap:5px;',
     'background:var(--color-base-200,#f4f4f5);',
     'border-color:var(--sidebar-border,color-mix(in srgb,var(--color-base-content,#18181b) 14%%,transparent));',
     'box-shadow:none;}',
+    '#mihomo-core-home[data-place="header"] svg.mh-grip{display:none;}',
     '#mihomo-core-home[data-place="header"]:hover{transform:none;box-shadow:none;',
     'background:var(--color-base-100,#ffffff);',
     'border-color:color-mix(in srgb,var(--color-primary,#605dff) 48%%,transparent);}',
@@ -1619,6 +1643,7 @@ PANEL_HOME_JS = """%s
   }
   function bindDrag(a) {
     var active = false, moved = false, startX = 0, startY = 0, baseL = 0, baseT = 0, pid = null;
+    a.addEventListener('dragstart', function (e) { e.preventDefault(); });
     a.addEventListener('pointerdown', function (e) {
       if (e.button && e.button !== 0) return;
       active = true; moved = false; pid = e.pointerId;
@@ -1627,8 +1652,8 @@ PANEL_HOME_JS = """%s
       baseL = r.left; baseT = r.top;
       if (a.setPointerCapture && pid != null) { try { a.setPointerCapture(pid); } catch (ex) {} }
     });
-    a.addEventListener('pointermove', function (e) {
-      if (!active) return;
+    window.addEventListener('pointermove', function (e) {
+      if (!active || (pid != null && e.pointerId != null && e.pointerId !== pid)) return;
       var dx = e.clientX - startX, dy = e.clientY - startY;
       if (!moved && Math.hypot(dx, dy) > 5) {
         moved = true;
@@ -1640,10 +1665,11 @@ PANEL_HOME_JS = """%s
       }
     });
     function finishDrag(e) {
-      if (!active) return;
+      if (!active || (pid != null && e.pointerId != null && e.pointerId !== pid)) return;
       active = false;
       a.removeAttribute('data-dragging');
       if (a.releasePointerCapture && pid != null) { try { a.releasePointerCapture(pid); } catch (ex) {} }
+      pid = null;
       if (moved) {
         suppressClick = true;
         var c = applyCustomPos(a, baseL + (e.clientX - startX), baseT + (e.clientY - startY));
@@ -1651,9 +1677,11 @@ PANEL_HOME_JS = """%s
         setTimeout(function () { suppressClick = false; }, 120);
       }
     }
-    a.addEventListener('pointerup', finishDrag);
-    a.addEventListener('pointercancel', function () {
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', function (e) {
+      if (!active || (pid != null && e.pointerId != null && e.pointerId !== pid)) return;
       active = false;
+      pid = null;
       a.removeAttribute('data-dragging');
     });
     a.addEventListener('click', function (e) {
@@ -1689,7 +1717,7 @@ PANEL_HOME_JS = """%s
     a.draggable = false;
     a.title = 'Mihomo Core 状态页（可拖拽移动位置，右键恢复默认停靠）';
     a.setAttribute('aria-label', '返回 Mihomo Core 状态页');
-    a.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg><span>状态页</span>';
+    a.innerHTML = '<svg class="mh-grip" viewBox="0 0 10 16" aria-hidden="true"><circle cx="2.5" cy="3" r="1.3"/><circle cx="7.5" cy="3" r="1.3"/><circle cx="2.5" cy="8" r="1.3"/><circle cx="7.5" cy="8" r="1.3"/><circle cx="2.5" cy="13" r="1.3"/><circle cx="7.5" cy="13" r="1.3"/></svg><svg class="mh-arrow" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg><span>状态页</span>';
     document.body.appendChild(a);
     bindDrag(a);
     if (typeof ResizeObserver !== 'undefined') {
@@ -2225,11 +2253,14 @@ def apply_custom_rules(action, items):
     rules = read_rules()
     if action == "set":
         norm = []
+        seen = set()
         for it in items:
             r, err = normalize_rule(it)
             if err:
                 return ({"ok": False, "message": err, "input": it}, 400)
-            norm.append(r)
+            if r.lower() not in seen:
+                seen.add(r.lower())
+                norm.append(r)
         applied, rules = norm, norm
         changed = True
     else:
@@ -2388,121 +2419,354 @@ def status_payload():
 PAGE = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f5f6f8" id="metaThemeColor">
 <title>Mihomo Core</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23ff7a18'/%3E%3Cstop offset='1' stop-color='%23e8520a'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='4' y='4' width='56' height='56' rx='14' fill='url(%23g)'/%3E%3Cpath d='M18 44V20l14 14 14-14v24' fill='none' stroke='%23fff' stroke-width='6.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
+  :root{
+    color-scheme:light;
+    --bg:#f5f6f8;--surface:#ffffff;--surface-2:#fafafa;--tertiary:#f0f0f0;--hover:#f5f6f8;--active:#eef0f3;
+    --border-subtle:#eeeeee;--border:#e5e5e5;--border-strong:#cccccc;
+    --text:#1f1f1f;--text-2:#5f6368;--text-3:#999999;
+    --btn-bg:#1f1f1f;--btn-fg:#ffffff;
+    --accent:@@BRAND@@;--accent-rgb:255,106,0;
+    --ok:#16a34a;--ok-soft:rgba(22,163,74,.12);
+    --warn:#d97706;--warn-soft:rgba(245,158,11,.12);
+    --err:#dc2626;--err-soft:rgba(239,68,68,.10);
+    --shadow:0 10px 40px rgba(0,0,0,.12);--card-shadow:0 1px 2px rgba(0,0,0,.03);
+    --mask:rgba(15,17,20,.42);
+  }
+  html[data-theme="dark"]{
+    color-scheme:dark;
+    --bg:#0a0a0c;--surface:#131316;--surface-2:#17171b;--tertiary:#1b1b20;--hover:rgba(255,255,255,.06);--active:rgba(255,255,255,.10);
+    --border-subtle:#202025;--border:rgba(255,255,255,.13);--border-strong:#3a3a42;
+    --text:#e6e6e9;--text-2:rgba(230,230,233,.72);--text-3:rgba(230,230,233,.50);
+    --btn-bg:rgba(255,255,255,.92);--btn-fg:#0a0a0c;
+    --accent:#ff8533;--accent-rgb:255,133,51;
+    --ok:#2ee59d;--ok-soft:rgba(46,229,157,.14);
+    --warn:#ffb03a;--warn-soft:rgba(255,176,58,.14);
+    --err:#ff6b6b;--err-soft:rgba(255,107,107,.14);
+    --shadow:0 10px 40px rgba(0,0,0,.5);--card-shadow:none;
+    --mask:rgba(0,0,0,.58);
+  }
+  html[data-theme="brutal"]{
+    color-scheme:light;
+    --bg:#fff6e5;--surface:#fffdf7;--surface-2:#ffeccd;--tertiary:#ffedcf;--hover:rgba(20,19,26,.05);--active:rgba(20,19,26,.09);
+    --border-subtle:rgba(20,19,26,.45);--border:#14131a;--border-strong:#14131a;
+    --text:#14131a;--text-2:#4a4757;--text-3:#6b6774;
+    --btn-bg:#14131a;--btn-fg:#fff6e5;
+    --accent:#e8541c;--accent-rgb:232,84,28;
+    --ok:#0fae7a;--ok-soft:rgba(15,174,122,.16);
+    --warn:#d98200;--warn-soft:rgba(217,130,0,.16);
+    --err:#e5484d;--err-soft:rgba(229,72,77,.16);
+    --shadow:4px 4px 0 0 #14131a;--card-shadow:4px 4px 0 0 #14131a;
+    --mask:rgba(20,19,26,.5);
+  }
   *{box-sizing:border-box;margin:0;padding:0}
-  body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Microsoft YaHei',sans-serif;background:#f5f6f8;color:#1a1a1a;padding:24px;display:flex;justify-content:center;align-items:center;min-height:100vh}
-  .wrap{width:45%;max-width:1200px;transform:translateY(-5%)}
-  .brand{font-size:22px;font-weight:700;color:#1a1a1a;margin-bottom:4px}
-  .brand span{color:@@BRAND@@}
-  .brand .ver{font-size:12px;color:#888;font-weight:600;margin-left:6px}
-  .sub{color:#888;font-size:13px;margin-bottom:20px}
-  .card{background:#fff;border-radius:14px;box-shadow:0 2px 10px rgba(0,0,0,.06);padding:20px;margin-bottom:16px}
-  .row{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #f0f0f0}
-  .row:last-child{border-bottom:none}
-  .k{color:#888;font-size:14px}
-  .v{font-weight:600;font-size:14px}
+  body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Microsoft YaHei',sans-serif;font-size:13px;background:var(--bg);color:var(--text);padding:18px 22px 32px;display:flex;flex-direction:column;align-items:center;min-height:100vh;min-height:100dvh;-webkit-font-smoothing:antialiased;transition:background .2s}
+  button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit}
+  .num{font-variant-numeric:tabular-nums}
+  .wrap{width:min(100%,880px);margin:auto 0}
+  /* ── 顶栏（对齐 CreditDaddy .head） ───────────────── */
+  .head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 2px 16px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:10px;min-width:0}
+  .logo{width:36px;height:36px;flex-shrink:0;display:block}
+  .title{font-family:'Avenir Next',Avenir,'Segoe UI Variable Display','Segoe UI',sans-serif;font-size:17px;font-weight:750;letter-spacing:-.4px;line-height:1.15;color:var(--text)}
+  .title span{color:var(--accent)}
+  .title .ver-tag{font-size:11.5px;color:var(--text-3);font-weight:600;margin-left:5px;letter-spacing:0}
+  .ver{color:var(--text-3);font-size:11.5px;line-height:1.55;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin-top:2px}
+  .head-right{display:flex;align-items:center;gap:8px;color:var(--text-3);font-size:12px}
+  .sched-chip{appearance:none;border:1px solid transparent;display:inline-flex;align-items:center;gap:6px;padding:5px 11px 5px 9px;border-radius:999px;background:var(--tertiary);color:var(--text-2);font-size:12px;font-weight:600;white-space:nowrap;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+  .sched-chip:hover{background:var(--hover);border-color:var(--border);color:var(--text)}
+  .sched-chip svg{width:13px;height:13px;flex-shrink:0;opacity:.85;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .head-sep{width:1px;height:18px;background:var(--border);flex:none}
+  .hmenu{position:relative;display:inline-flex}
+  .icon-btn{width:28px;height:28px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;border:1px solid transparent;background:var(--hover);color:var(--text-2);cursor:pointer;transition:all .15s;padding:0}
+  .icon-btn:hover{background:var(--active);color:var(--text)}
+  .icon-btn:active{transform:scale(.92)}
+  .icon-btn svg{width:15px;height:15px;flex-shrink:0;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .hmenu-pop{position:absolute;right:0;top:calc(100% + 10px);z-index:60;width:292px;background:var(--surface);border:1px solid var(--border-subtle);border-radius:14px;padding:7px;box-shadow:var(--shadow);display:none}
+  .hmenu-pop.show{display:block}
+  .hmenu-group{padding:3px 0}
+  .hmenu-group + .hmenu-group{margin-top:4px;padding-top:7px;border-top:1px solid var(--border-subtle)}
+  .hmenu-title{padding:4px 10px 5px;font-size:10.5px;font-weight:700;letter-spacing:.6px;color:var(--text-3);text-transform:uppercase}
+  .hmenu-item{display:flex;align-items:center;gap:9px;width:100%;padding:7px 10px;border:0;border-radius:8px;background:transparent;color:var(--text-2);font-size:12.5px;font-weight:600;cursor:pointer;text-align:left;text-decoration:none}
+  .hmenu-item:hover{background:var(--hover);color:var(--text)}
+  .hmenu-item svg{width:14px;height:14px;flex-shrink:0;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .hmenu-ext{margin-left:auto;color:var(--text-3);font-size:11px;font-weight:600}
+  .mode-seg{display:flex;width:100%;gap:3px;margin:2px 0 4px;padding:3px;border-radius:9px;background:var(--tertiary)}
+  .seg-btn{flex:1 1 0;min-width:0;display:inline-flex;align-items:center;justify-content:center;gap:3px;padding:6px 2px;border:0;border-radius:7px;background:transparent;color:var(--text-3);font-size:11.5px;font-weight:600;line-height:1;cursor:pointer;white-space:nowrap}
+  .seg-btn:hover{color:var(--text)}
+  .seg-btn.on{background:var(--surface);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.12)}
+  html[data-theme="dark"] .seg-btn.on{background:var(--active);box-shadow:none}
+  html[data-theme="brutal"] .seg-btn.on{background:var(--surface);color:var(--text);border:1px solid var(--border);box-shadow:none}
+  .hmenu-ver{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px 4px;margin-top:4px;border-top:1px solid var(--border-subtle);color:var(--text-3);font-size:11px}
+  /* ── 外壳面板 + 工具栏 + 双栏子卡片（对齐 CreditDaddy .panel/.toolbar/.list/.card） ── */
+  .panel{background:var(--surface);border:1px solid var(--border-subtle);border-radius:18px;box-shadow:var(--card-shadow);overflow:hidden;margin-bottom:12px}
+  .toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border-subtle);flex-wrap:wrap}
+  .summary{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .stat{display:inline-flex;align-items:baseline;gap:4px;white-space:nowrap;font-size:12px}
+  .stat span{color:var(--text-3);font-weight:500}
+  .stat strong{font-weight:700;color:var(--text);font-variant-numeric:tabular-nums}
+  .divider{width:1px;height:14px;background:var(--border-subtle)}
+  .actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--text-3);opacity:.45;flex:none;display:inline-block}
+  .dot.on{background:var(--ok);opacity:1;box-shadow:0 0 5px var(--ok)}
+  .dot.pulse{animation:dot-pulse 2.2s ease-out infinite}
+  .dot.off{background:var(--err);opacity:1;box-shadow:0 0 5px var(--err)}
+  @keyframes dot-pulse{0%{box-shadow:0 0 0 0 rgba(22,163,74,.45)}70%{box-shadow:0 0 0 5px transparent}100%{box-shadow:0 0 0 0 transparent}}
+  .list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:12px}
+  .card{position:relative;padding:13px 15px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border-subtle);transition:background .12s,border-color .12s;min-width:0}
+  .card:hover{border-color:var(--border-strong)}
+  .card-h{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:700;color:var(--text);margin-bottom:8px;padding-bottom:6px;border-bottom:1px dashed var(--border-subtle)}
+  .card-sub{font-size:11px;font-weight:500;color:var(--text-3)}
+  .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--border-subtle);min-width:0}
+  .row:last-child{border-bottom:none;padding-bottom:2px}
+  .k{color:var(--text-2);font-size:12.5px;white-space:nowrap;flex-shrink:0}
+  .v{font-weight:600;font-size:12.5px;text-align:right;color:var(--text);min-width:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
   .click{cursor:pointer}
-  .pill{display:inline-block;padding:2px 10px;border-radius:20px;font-size:12px;font-weight:600}
-  .ok{background:#e6f6ec;color:#1a9e4e}
-  .down{background:#fdeaea;color:#d93025}
-  .h{font-size:14px;font-weight:700;margin-bottom:10px}
+  .click:hover{text-decoration:underline}
+  .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:600;line-height:1.4}
+  .ok{background:var(--ok-soft);color:var(--ok)}
+  .down{background:var(--err-soft);color:var(--err)}
+  .notice{margin-bottom:12px;padding:10px 14px;border-radius:12px;background:var(--warn-soft);border:1px solid rgba(217,119,6,.25);color:var(--warn);font-size:12.5px;line-height:1.6}
+  .meta-tip{padding:11px 16px;text-align:center;color:var(--text-3);font-size:12.5px;line-height:1.75}
+  .meta-tip a{color:var(--accent);font-weight:600;text-decoration:none;cursor:pointer}
+  .meta-tip a:hover{text-decoration:underline}
   .meta-short{display:none}
-  /* ── 初始化 / 全平台引导卡片 ─────────────────── */
-  .init-card{border:1.5px solid #ffd7ad;background:linear-gradient(180deg,#fffaf5 0%,#fff 46%)}
+  /* ── 初始化引导（收纳在家族 .panel 风格中） ────────── */
+  .init-card{border-color:rgba(var(--accent-rgb),.45);padding:14px 16px}
   .init-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
-  .init-title{font-size:15px;font-weight:700;color:#1a1a1a}
-  .init-badge{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:#fff1e6;color:@@BRAND@@}
-  .init-tip{font-size:12.5px;color:#5f6368;line-height:1.65;background:#fff8f0;border:1px solid #ffe4c4;border-radius:10px;padding:9px 11px;margin-bottom:10px}
-  .init-warn{font-size:12px;color:#8a4b00;background:#fff4d6;border:1px solid #f7d996;border-radius:8px;padding:7px 10px;margin-bottom:8px;line-height:1.5}
-  .init-err{font-size:12px;color:#d93025;margin-top:7px;min-height:16px}
-  .init-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap}
+  .init-title{font-size:14px;font-weight:700;color:var(--text)}
+  .init-badge{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:rgba(var(--accent-rgb),.14);color:var(--accent)}
+  .init-tip{font-size:12px;color:var(--text-2);line-height:1.6;background:var(--surface-2);border:1px solid var(--border-subtle);border-radius:10px;padding:8px 11px;margin-bottom:10px}
+  .init-tip code,.init-warn code{background:var(--tertiary);border-radius:4px;padding:1px 5px;font-size:11.5px}
+  .init-warn{font-size:12px;color:var(--warn);background:var(--warn-soft);border:1px solid rgba(217,119,6,.28);border-radius:8px;padding:7px 10px;margin-bottom:8px;line-height:1.5}
+  .init-grid{display:grid;grid-template-columns:1fr 2fr;gap:10px}
+  .init-grid .m-field{margin-top:0}
+  .init-err{font-size:12px;color:var(--err);margin-top:7px;min-height:16px}
+  .init-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap}
+  /* ── 全平台提示弹窗内容 ─────────────────────────── */
   .env-pills{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
-  .env-pill{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:600;background:#f4f5f7;color:#4b5563}
-  .env-pill.accent{background:#fff1e6;color:@@BRAND@@}
-  .env-line{font-size:12.5px;color:#555;line-height:1.7;margin-top:4px;word-break:break-all}
-  .env-line code{background:#f4f5f7;border-radius:4px;padding:1px 5px;font-size:11.5px}
-  .env-links{margin-top:8px;font-size:12px;color:#888}
-  .env-links a{color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer}
+  .env-pill{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:600;background:var(--tertiary);color:var(--text-2)}
+  .env-pill.accent{background:rgba(var(--accent-rgb),.14);color:var(--accent)}
+  .env-line{font-size:12.5px;color:var(--text-2);line-height:1.7;margin-top:4px;word-break:break-all}
+  .env-line code{background:var(--tertiary);border-radius:4px;padding:1px 5px;font-size:11.5px;color:var(--text)}
+  .env-links{margin-top:10px;padding-top:8px;border-top:1px solid var(--border-subtle);font-size:12px;color:var(--text-3)}
+  .env-links a{color:var(--accent);font-weight:600;text-decoration:none;cursor:pointer}
   .env-links a:hover{text-decoration:underline}
+  /* ── 按钮族（对齐 CreditDaddy .btn） ─────────────── */
+  .btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text-2);font-size:12px;font-weight:600;cursor:pointer;transition:all .15s;line-height:1.25;white-space:nowrap}
+  .btn:hover{background:var(--hover);border-color:var(--border-strong);color:var(--text)}
+  .btn:active{transform:translateY(1px)}
+  .btn.primary{background:var(--btn-bg);color:var(--btn-fg);border-color:var(--btn-bg)}
+  .btn.primary:hover{opacity:.88;background:var(--btn-bg);color:var(--btn-fg);border-color:var(--btn-bg)}
+  .btn.danger{background:var(--err);border-color:var(--err);color:#fff}
+  .btn.danger:hover{filter:brightness(.93);background:var(--err);border-color:var(--err);color:#fff}
+  .btn.ghost{background:transparent;border-color:var(--border);color:var(--text-2)}
+  .btn.ghost:hover{background:var(--hover);border-color:var(--border-strong);color:var(--text)}
+  .btn:disabled{opacity:.55;cursor:not-allowed}
+  .btn svg{width:14px;height:14px;flex-shrink:0;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .btn:focus-visible,.icon-btn:focus-visible,.sched-chip:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  /* ── 狂野派贴纸化增强（对齐 CreditDaddy & 10Router） ── */
+  html[data-theme="brutal"] .panel,
+  html[data-theme="brutal"] .card,
+  html[data-theme="brutal"] .modal,
+  html[data-theme="brutal"] .hmenu-pop{border:1.5px solid var(--border);box-shadow:4px 4px 0 0 #14131a}
+  html[data-theme="brutal"] .card{box-shadow:3px 3px 0 0 #14131a}
+  html[data-theme="brutal"] .icon-btn,
+  html[data-theme="brutal"] .sched-chip{background:var(--surface);border:1.5px solid var(--border);box-shadow:2px 2px 0 0 #14131a}
+  html[data-theme="brutal"] .btn{border:1.5px solid var(--border)}
+  html[data-theme="brutal"] .btn:not(.primary):not(.danger){background:var(--surface);color:var(--text);box-shadow:2px 2px 0 0 #14131a}
+  html[data-theme="brutal"] .btn.primary{box-shadow:3px 3px 0 0 #14131a}
+  html[data-theme="brutal"] .btn.danger{background:var(--err);border-color:var(--border);color:#fff;box-shadow:3px 3px 0 0 #14131a}
+  html[data-theme="brutal"] .btn:active,
+  html[data-theme="brutal"] .icon-btn:active{transform:translate(1px,1px);box-shadow:1px 1px 0 0 #14131a}
   /* ── 自定义模态对话框 ───────────────────────────── */
-  .mask{position:fixed;inset:0;background:rgba(15,17,20,.45);display:flex;align-items:center;justify-content:center;padding:20px;z-index:50;opacity:0;pointer-events:none;transition:opacity .18s ease}
+  .mask{position:fixed;inset:0;background:var(--mask);display:flex;justify-content:center;padding:20px;z-index:50;overflow-y:auto;opacity:0;pointer-events:none;transition:opacity .18s ease}
   .mask.on{opacity:1;pointer-events:auto}
-  .modal{width:min(94vw,430px);background:#fff;border-radius:16px;box-shadow:0 20px 55px rgba(0,0,0,.25);padding:20px;opacity:0;transform:translateY(10px) scale(.97);transition:opacity .18s ease,transform .18s ease}
+  .modal{width:min(94vw,440px);margin:auto;background:var(--surface);border:1px solid var(--border-subtle);border-radius:16px;box-shadow:var(--shadow);padding:20px;opacity:0;transform:translateY(10px) scale(.97);transition:opacity .18s ease,transform .18s ease}
+  .modal.wide{width:min(95vw,600px)}
   .mask.on .modal{opacity:1;transform:none}
   .m-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
-  .m-ic{width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;flex:0 0 auto;background:#fff1e6;color:@@BRAND@@}
-  .m-ic.q{background:#fff1e6;color:@@BRAND@@}
+  .m-ic{width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;flex:0 0 auto;background:rgba(var(--accent-rgb),.14);color:var(--accent)}
+  .m-ic.q{background:rgba(var(--accent-rgb),.14);color:var(--accent)}
   .m-ic.run{background:transparent}
-  .m-ic.good{background:#e6f6ec;color:#1a9e4e}
-  .m-ic.bad{background:#fdeaea;color:#d93025}
-  .m-title{font-size:15px;font-weight:700;line-height:1.4}
-  .m-body{font-size:13px;color:#555;line-height:1.7;word-break:break-word}
-  .m-body b{color:#1a1a1a}
-  .m-body code{background:#f4f5f7;border-radius:4px;padding:1px 5px;font-size:12px;word-break:break-all}
-  .m-note{margin-top:8px;font-size:12px;color:#999;line-height:1.6}
+  .m-ic.good{background:var(--ok-soft);color:var(--ok)}
+  .m-ic.bad{background:var(--err-soft);color:var(--err)}
+  .m-title{font-size:15px;font-weight:700;line-height:1.4;color:var(--text)}
+  .m-body{font-size:13px;color:var(--text-2);line-height:1.7;word-break:break-word}
+  .m-body b{color:var(--text)}
+  .m-body code{background:var(--tertiary);border-radius:4px;padding:1px 5px;font-size:12px;word-break:break-all;color:var(--text)}
+  .m-note{margin-top:8px;font-size:12px;color:var(--text-3);line-height:1.6}
   .steps{list-style:none;margin:12px 0 2px}
-  .steps li{display:flex;align-items:center;gap:9px;padding:5px 0;font-size:13px;color:#a2a2a2}
-  .steps li .dot{width:15px;height:15px;border-radius:50%;border:2px solid #dcdfe3;flex:0 0 auto;display:flex;align-items:center;justify-content:center;font-size:9px;color:#fff}
-  .steps li.doing{color:#1a1a1a;font-weight:600}
-  .steps li.doing .dot{border-color:@@BRAND@@;border-top-color:transparent;animation:spin .7s linear infinite}
-  .steps li.done{color:#1a1a1a}
-  .steps li.done .dot{background:#e6f6ec;border-color:#1a9e4e;color:#1a9e4e}
-  .steps li.fail .dot{background:#fdeaea;border-color:#d93025;color:#d93025}
-  .steps li .det{margin-left:auto;color:#9a9a9a;font-size:11.5px;font-weight:400;text-align:right;max-width:56%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .spin{width:26px;height:26px;border:3px solid #ffe0c7;border-top-color:@@BRAND@@;border-radius:50%;animation:spin .7s linear infinite}
+  .steps li{display:flex;align-items:center;gap:9px;padding:5px 0;font-size:13px;color:var(--text-3)}
+  .steps li .dot{width:15px;height:15px;border-radius:50%;border:2px solid var(--border);flex:0 0 auto;display:flex;align-items:center;justify-content:center;font-size:9px;color:#fff}
+  .steps li.doing{color:var(--text);font-weight:600}
+  .steps li.doing .dot{border-color:var(--accent);border-top-color:transparent;animation:spin .7s linear infinite}
+  .steps li.done{color:var(--text)}
+  .steps li.done .dot{background:var(--ok-soft);border-color:var(--ok);color:var(--ok)}
+  .steps li.fail .dot{background:var(--err-soft);border-color:var(--err);color:var(--err)}
+  .steps li .det{margin-left:auto;color:var(--text-3);font-size:11.5px;font-weight:400;text-align:right;max-width:56%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .spin{width:26px;height:26px;border:3px solid rgba(var(--accent-rgb),.22);border-top-color:var(--accent);border-radius:50%;animation:spin .7s linear infinite}
   @keyframes spin{to{transform:rotate(360deg)}}
-  .m-foot{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
-  .btn{appearance:none;border:none;border-radius:9px;padding:8px 16px;font-size:13px;font-weight:600;cursor:pointer;background:#f2f3f5;color:#3d4149;transition:filter .15s,transform .05s}
-  .btn:hover{filter:brightness(.96)}
-  .btn:active{transform:translateY(1px)}
-  .btn.primary{background:@@BRAND@@;color:#fff}
-  .btn.danger{background:#d93025;color:#fff}
-  .btn:focus-visible{outline:2px solid @@BRAND@@;outline-offset:2px}
+  .m-foot{display:flex;gap:8px;justify-content:flex-end;margin-top:16px}
+  .m-foot .btn{padding:7px 14px;font-size:12.5px}
   .m-field{margin-top:10px}
-  .m-lbl{display:block;font-size:12px;color:#777;margin-bottom:4px;font-weight:600}
-  .m-inp{width:100%;padding:8px 10px;border:1px solid #dcdfe3;border-radius:8px;font-size:13px;outline:none;background:#fff;color:#1a1a1a}
-  .m-inp:focus{border-color:@@BRAND@@}
-  .r-list{max-height:220px;overflow-y:auto;border:1px solid #f0f0f0;border-radius:10px;padding:6px 10px;margin-top:10px}
-  .r-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid #f5f5f5;font-size:12.5px}
+  .m-lbl{display:block;font-size:12px;color:var(--text-2);margin-bottom:4px;font-weight:600}
+  .m-inp{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:13px;outline:none;background:var(--surface-2);color:var(--text)}
+  .m-inp:focus{border-color:var(--accent)}
+  select.m-inp option{background:var(--surface);color:var(--text)}
+  .r-tabs{display:flex;gap:4px;padding:3px;border-radius:9px;background:var(--tertiary);margin-top:8px}
+  .r-tab{flex:1;border:0;border-radius:7px;padding:6px 10px;background:transparent;color:var(--text-2);font-size:12px;font-weight:600;cursor:pointer}
+  .r-tab.on{background:var(--surface);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.10)}
+  html[data-theme="dark"] .r-tab.on{background:var(--active);box-shadow:none}
+  html[data-theme="brutal"] .r-tab.on{background:var(--surface);border:1px solid var(--border);box-shadow:none}
+  .r-builder{display:flex;gap:6px;margin-top:10px;align-items:stretch;flex-wrap:wrap}
+  .r-builder .r-type{width:152px;flex:0 0 auto;padding:7px 8px;font-size:12.5px}
+  .r-builder .r-val{flex:1 1 180px;min-width:0}
+  .r-opt{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:6px;font-size:12px;color:var(--text-2)}
+  .r-opt label{display:inline-flex;align-items:center;gap:4px;cursor:pointer;user-select:none}
+  .r-presets{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:8px}
+  .r-presets-lbl{font-size:11.5px;color:var(--text-3);margin-right:2px}
+  .r-preset{appearance:none;border:1px solid var(--border);background:var(--surface-2);color:var(--text-2);border-radius:999px;padding:2px 9px;font-size:11.5px;font-weight:600;cursor:pointer;transition:all .12s}
+  .r-preset:hover{border-color:var(--accent);color:var(--accent);background:var(--hover)}
+  .r-tools{display:flex;align-items:center;gap:6px;margin-top:10px;flex-wrap:wrap}
+  .r-tools .m-inp{flex:1 1 140px;padding:6px 9px;font-size:12px}
+  .r-count{font-size:11.5px;color:var(--text-3);white-space:nowrap}
+  .r-list{max-height:240px;overflow-y:auto;border:1px solid var(--border-subtle);border-radius:10px;padding:4px 10px;margin-top:8px;background:var(--surface-2)}
+  .r-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--border-subtle);font-size:12px}
   .r-item:last-child{border-bottom:none}
-  .r-item code{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .r-del{appearance:none;border:none;background:#fdeaea;color:#d93025;border-radius:6px;padding:2px 8px;font-size:11.5px;font-weight:600;cursor:pointer}
-  .r-add{display:flex;gap:8px;margin-top:10px}
-  .r-add .m-inp{flex:1}
-  @media (max-width:600px){
-    body{padding:16px}
-    .wrap{width:90%;transform:translateY(-13%)}
-    .brand{font-size:19px}
-    .card{padding:14px}
-    .row{padding:7px 0}
-    .k,.v{font-size:13px}
-    .card .meta-tip{font-size:12px;line-height:1.6}
+  .r-main{display:flex;align-items:center;gap:6px;flex:1;min-width:0;flex-wrap:wrap}
+  .r-badge{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;background:rgba(var(--accent-rgb),.12);color:var(--accent);font-size:10.5px;font-weight:700;white-space:nowrap}
+  .r-valtxt{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--text);word-break:break-all;font-size:12px}
+  .r-ops{display:inline-flex;align-items:center;gap:4px;flex-shrink:0}
+  .r-op{appearance:none;border:1px solid var(--border);background:var(--surface);color:var(--text-2);border-radius:6px;padding:2px 7px;font-size:11.5px;font-weight:600;cursor:pointer}
+  .r-op:hover{border-color:var(--border-strong);color:var(--text);background:var(--hover)}
+  .r-op:disabled{opacity:.4;cursor:not-allowed}
+  .r-del{appearance:none;border:none;background:var(--err-soft);color:var(--err);border-radius:6px;padding:2px 8px;font-size:11.5px;font-weight:600;cursor:pointer}
+  .r-del:hover{background:var(--err);color:#fff}
+  .r-edit-row{display:flex;gap:6px;width:100%;align-items:center}
+  .r-edit-row .m-inp{flex:1;padding:5px 8px;font-size:12px}
+  .r-textarea{width:100%;min-height:190px;max-height:300px;margin-top:8px;padding:9px 10px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2);color:var(--text);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.6;resize:vertical;outline:none}
+  .r-textarea:focus{border-color:var(--accent)}
+  .r-bulk-acts{display:flex;gap:8px;justify-content:flex-end;margin-top:8px;flex-wrap:wrap}
+  .r-status{margin-top:8px;font-size:12px;min-height:16px;color:var(--text-3)}
+  .r-status.ok{color:var(--ok);background:transparent;padding:0}
+  .r-status.err{color:var(--err)}
+  .r-status.warn{color:var(--warn)}
+  @media (max-width:680px){
+    body{padding:14px 14px 28px}
+    .head{padding:2px 0 12px}
+    .list{grid-template-columns:1fr;padding:10px}
+    .init-grid{grid-template-columns:1fr;gap:10px}
+    .toolbar{padding:10px 12px}
+    .actions{width:100%}
+    .actions .btn{flex:1}
     .modal{padding:16px}
     .m-foot{flex-direction:row-reverse}
-    .btn{flex:1;padding:10px 12px}
+    .m-foot .btn{flex:1;padding:9px 12px}
     .meta-full{display:none}
     .meta-short{display:block}
   }
-</style></head><body>
+</style>
+<script>
+(function(){
+  var m='auto';
+  try{m=localStorage.getItem('mihomo-core-theme')||'auto';}catch(e){}
+  var dark=(m==='dark')||(m==='auto'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);
+  if(m==='brutal')document.documentElement.setAttribute('data-theme','brutal');
+  else if(dark)document.documentElement.setAttribute('data-theme','dark');
+})();
+</script>
+</head><body>
 <div class="wrap">
 @@HINT@@
-  <div class="brand">Mihomo <span>Core</span> <span class="ver" id="appVer">v@@APP_VERSION@@</span></div>
-  <div class="sub">mihomo 内核代理服务 · mixed @@PROXY_PORT@@ · Clash API @@API_PORT@@ · 面板 @@API_PORT@@@@PANEL_PATH@@</div>
-  <div class="card init-card" id="initBanner" style="display:none">
+  <header class="head">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 64 64" aria-hidden="true">
+        <defs><linearGradient id="mhLogoG" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff7a18"/><stop offset="1" stop-color="#e8520a"/></linearGradient></defs>
+        <rect x="3" y="3" width="58" height="58" rx="15" fill="url(#mhLogoG)"/>
+        <path d="M18 44V20l14 14 14-14v24" fill="none" stroke="#fff" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div>
+        <div class="title">Mihomo <span>Core</span> <span class="ver-tag" id="appVer">v@@APP_VERSION@@</span></div>
+        <div class="ver">mixed @@PROXY_PORT@@ · Clash API @@API_PORT@@ · 面板 @@API_PORT@@@@PANEL_PATH@@</div>
+      </div>
+    </div>
+    <div class="head-right">
+      <button type="button" class="sched-chip" id="platformHintBtn" onclick="showPlatformHintsModal()" title="点击查看全平台接入与使用提示">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+        <span id="hintChipLabel">全平台接入与使用提示</span>
+      </button>
+      <div class="head-sep"></div>
+      <div class="hmenu">
+        <button type="button" class="icon-btn" id="btnHeaderMenu" title="外观主题与快捷操作" aria-label="外观主题与快捷操作">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+        </button>
+        <div class="hmenu-pop" id="hmenuPop">
+          <div class="hmenu-group">
+            <div class="hmenu-title">外观</div>
+            <div class="mode-seg" id="themeSeg">
+              <button type="button" class="seg-btn" data-theme-mode="auto">跟随系统</button>
+              <button type="button" class="seg-btn" data-theme-mode="light">亮色</button>
+              <button type="button" class="seg-btn" data-theme-mode="dark">暗色</button>
+              <button type="button" class="seg-btn" data-theme-mode="brutal">狂野派</button>
+            </div>
+          </div>
+          <div class="hmenu-group">
+            <div class="hmenu-title">工作区</div>
+            <button type="button" class="hmenu-item" onclick="closeHeaderMenu();showPlatformHintsModal()">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+              <span>全平台接入与使用提示</span>
+            </button>
+            <button type="button" class="hmenu-item" onclick="closeHeaderMenu();openSetupView()">
+              <svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+              <span>初始化 / 修改订阅地址</span>
+            </button>
+            <button type="button" class="hmenu-item" onclick="closeHeaderMenu();manageRules()">
+              <svg viewBox="0 0 24 24"><path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><path d="M4 6h.01"/><path d="M4 12h.01"/><path d="M4 18h.01"/></svg>
+              <span>管理自定义规则</span>
+            </button>
+            <button type="button" class="hmenu-item" onclick="closeHeaderMenu();openPanel(event)">
+              <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/><path d="M14 9l3 3-3 3"/></svg>
+              <span>进入 MetaCubeXD 面板</span>
+            </button>
+          </div>
+          <div class="hmenu-group">
+            <div class="hmenu-title">关于</div>
+            <a class="hmenu-item" id="hmGithubLink" href="https://github.com/techysy/mihomo-core" target="_blank" rel="noopener" onclick="closeHeaderMenu()">
+              <svg viewBox="0 0 24 24"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
+              <span>GitHub 项目主页</span>
+              <span class="hmenu-ext">↗</span>
+            </a>
+            <a class="hmenu-item" href="https://github.com/techysy/mihomo-core/releases" target="_blank" rel="noopener" onclick="closeHeaderMenu()">
+              <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>Releases 版本发布</span>
+              <span class="hmenu-ext">↗</span>
+            </a>
+          </div>
+          <div class="hmenu-ver"><span>Mihomo Core</span><span class="num">v@@APP_VERSION@@</span></div>
+        </div>
+      </div>
+    </div>
+  </header>
+  <div class="panel init-card" id="initBanner" style="display:none">
     <div class="init-head">
       <div class="init-title" id="initTitle">首次使用 · 初始化订阅地址</div>
       <span class="init-badge" id="initBadge">初始化引导</span>
     </div>
     <div class="init-tip" id="initEnvTip">填入 Clash / Mihomo YAML 订阅链接后，将自动校验配置并热重载生效；后续随时可更改或清除。</div>
     <div class="init-warn" id="initAuthWarn" style="display:none">当前状态页已启用 API 密钥（<code>MIHOMO_STATUS_KEY</code>），请在浏览器地址后附加 <code>?key=你的密钥</code> 后再保存或修改订阅。</div>
-    <div class="m-field" style="margin-top:0">
-      <label class="m-lbl" for="initSubNameInp">订阅名称（可选）</label>
-      <input class="m-inp" id="initSubNameInp" placeholder="如：主订阅 / 机场A">
-    </div>
-    <div class="m-field">
-      <label class="m-lbl" for="initSubUrlInp">订阅链接（Clash / Mihomo YAML）</label>
-      <input class="m-inp" id="initSubUrlInp" placeholder="https://...">
+    <div class="init-grid">
+      <div class="m-field">
+        <label class="m-lbl" for="initSubNameInp">订阅名称（可选）</label>
+        <input class="m-inp" id="initSubNameInp" placeholder="如：主订阅 / 机场A">
+      </div>
+      <div class="m-field">
+        <label class="m-lbl" for="initSubUrlInp">订阅链接（Clash / Mihomo YAML）</label>
+        <input class="m-inp" id="initSubUrlInp" placeholder="https://...">
+      </div>
     </div>
     <div class="init-err" id="initErr" style="display:none"></div>
     <div class="init-actions">
@@ -2511,35 +2775,46 @@ PAGE = """<!doctype html>
       <button type="button" class="btn primary" id="initSaveBtn" onclick="saveInitSub()">保存并立即拉取</button>
     </div>
   </div>
-  <div class="card">
-    <div class="h">内核状态</div>
-    <div class="row"><span class="k">Clash API (:@@API_PORT@@)</span><span id="api" class="pill down">检测中…</span></div>
-    <div class="row"><span class="k">内核版本</span><span id="ver" class="v click" style="color:@@BRAND@@" title="点击检查并更新内核">—</span></div>
-    <div class="row"><span class="k">面板版本</span><span id="panelVer" class="v click" style="color:@@BRAND@@" title="点击检查并更新内置面板">—</span></div>
-    <div class="row"><span class="k">模式</span><span id="mode" class="v">—</span></div>
-    <div class="row"><span class="k">节点数</span><span id="nodes" class="v">—</span></div>
-    <div class="row"><span class="k">规则数</span><span id="rules" class="v">—</span></div>
-    <div class="row"><span class="k">自定义规则</span><span id="customRules" class="v click" style="color:@@BRAND@@" title="点击查看或管理自定义规则">0 条</span></div>
-    <div class="row"><span class="k">订阅</span><span id="subs" class="v click" title="点击配置或更新订阅">未配置</span></div>
-    <div class="row" id="sysProxyRow" style="display:none"><span class="k">系统代理</span><span id="sysProxy" class="v click" title="点击切换操作系统代理">检测中…</span></div>
-    <div class="row"><span class="k">混合代理端口</span><span class="v">@@PROXY_PORT@@</span></div>
-  </div>
-  <div class="card" id="platformCard" style="padding:14px 18px">
-    <div class="h" style="margin-bottom:8px">全平台接入与使用提示</div>
-    <div class="env-pills" id="envPills"></div>
-    <div class="env-line" id="envProxyTip">正在读取当前平台运行配置…</div>
-    <div class="env-line" id="envChannelTip"></div>
-    <div class="env-links">
-      快捷操作：<a href="javascript:void(0)" onclick="openSetupView()">初始化 / 修改订阅地址</a> ·
-      <a href="javascript:void(0)" onclick="manageRules()">自定义规则</a> ·
-      <a href="javascript:void(0)" onclick="openPanel(event)">进入 MetaCubeXD</a>
+  <section class="panel">
+    <div class="toolbar">
+      <div class="summary">
+        <span class="dot" id="apiDot"></span>
+        <div class="stat"><span>API :@@API_PORT@@</span><strong id="apiStateText">检测中</strong></div>
+        <div class="divider"></div>
+        <div class="stat"><span>节点</span><strong id="nodesSum">—</strong></div>
+        <div class="divider"></div>
+        <div class="stat"><span>规则</span><strong id="rulesSum">—</strong></div>
+        <div class="divider"></div>
+        <div class="stat"><span>混合端口</span><strong>@@PROXY_PORT@@</strong></div>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn" onclick="manageSub()">订阅管理</button>
+        <button type="button" class="btn" onclick="manageRules()">自定义规则</button>
+        <button type="button" class="btn primary" onclick="openPanel(event)">打开 MetaCubeXD</button>
+      </div>
     </div>
-  </div>
-  <div class="card meta-tip" style="text-align:center;color:#888;font-size:13px;line-height:1.8">
-    <span class="meta-full">面板已内置，<a href="javascript:void(0)" onclick="openPanel(event)" title="在当前窗口打开 MetaCubeXD 面板" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">MetaCubeXD</a>（与 API 同源，打开即连，无需填地址）<br>
-    点上方橙色「面板版本」可检查并更新面板</span>
-    <span class="meta-short"><a href="javascript:void(0)" onclick="openPanel(event)" style="color:@@BRAND@@;font-weight:600;text-decoration:none;cursor:pointer">MetaCubeXD</a>（内置，打开即连）<br>
-    点「面板版本」可检查更新</span>
+    <div class="list">
+      <div class="card">
+        <div class="card-h"><span>内核与面板</span><span class="card-sub">点击高亮项检查更新</span></div>
+        <div class="row"><span class="k">Clash API (:@@API_PORT@@)</span><span id="api" class="pill down">检测中…</span></div>
+        <div class="row"><span class="k">内核版本</span><span id="ver" class="v click" style="color:var(--accent)" title="点击检查并更新内核">—</span></div>
+        <div class="row"><span class="k">面板版本</span><span id="panelVer" class="v click" style="color:var(--accent)" title="点击检查并更新内置面板">—</span></div>
+        <div class="row"><span class="k">运行模式</span><span id="mode" class="v">—</span></div>
+        <div class="row"><span class="k">混合代理端口</span><span class="v">@@PROXY_PORT@@</span></div>
+      </div>
+      <div class="card">
+        <div class="card-h"><span>订阅与规则策略</span><span class="card-sub">状态实时刷新</span></div>
+        <div class="row"><span class="k">订阅</span><span id="subs" class="v click" title="点击配置或更新订阅">未配置</span></div>
+        <div class="row"><span class="k">节点数</span><span id="nodes" class="v">—</span></div>
+        <div class="row"><span class="k">规则数</span><span id="rules" class="v">—</span></div>
+        <div class="row"><span class="k">自定义规则</span><span id="customRules" class="v click" style="color:var(--accent)" title="点击查看或管理自定义规则">0 条</span></div>
+        <div class="row" id="sysProxyRow" style="display:none"><span class="k">系统代理</span><span id="sysProxy" class="v click" title="点击切换操作系统代理">检测中…</span></div>
+      </div>
+    </div>
+  </section>
+  <div class="panel meta-tip">
+    <span class="meta-full">面板已内置，<a href="javascript:void(0)" onclick="openPanel(event)" title="在当前窗口打开 MetaCubeXD 面板">MetaCubeXD</a>（与 API 同源，打开即连，无需填地址）· 点上方「面板版本」可检查并更新面板</span>
+    <span class="meta-short"><a href="javascript:void(0)" onclick="openPanel(event)">MetaCubeXD</a>（内置，打开即连）<br>点「面板版本」可检查更新</span>
   </div>
 </div>
 
@@ -2571,6 +2846,7 @@ var API_KEY = new URLSearchParams(location.search).get('key') || '';
 */
 var Modal = (function(){
   var mask = document.getElementById('mask'),
+      box = document.getElementById('modal'),
       elIc = document.getElementById('mIc'),
       elTt = document.getElementById('mTitle'),
       elBd = document.getElementById('mBody'),
@@ -2627,6 +2903,7 @@ var Modal = (function(){
     if(!mask.classList.contains('on')) return;
     mask.classList.remove('on');
     mask.setAttribute('aria-hidden','true');
+    if(box) box.classList.remove('wide');
     var o = cur;
     cur = null;
     if(o) o.closed = true;
@@ -2665,6 +2942,7 @@ var Modal = (function(){
     handle.buttons = (s.buttons || []).slice();
     lastFocus = document.activeElement;
     cur = handle;
+    if(box) box.classList.toggle('wide', !!s.wide);
     mask.classList.add('on');
     mask.setAttribute('aria-hidden','false');
     paint(handle);
@@ -2673,9 +2951,11 @@ var Modal = (function(){
 
   document.addEventListener('keydown', function(e){
     if(!mask.classList.contains('on') || !cur) return;
+    if(e.isComposing || e.keyCode === 229) return;
     if(e.key === 'Escape'){ if(cur.dismissible) close(null); }
     else if(e.key === 'Enter'){
-      if(e.target && e.target.tagName === 'BUTTON') return;
+      var tag = e.target ? e.target.tagName : '';
+      if(tag === 'BUTTON' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'A') return;
       var b = cur.buttons || [];
       for(var i=0;i<b.length;i++){
         if(b[i].style === 'primary' || b[i].style === 'danger'){ e.preventDefault(); close(b[i].value); return; }
@@ -2776,7 +3056,7 @@ function resultBody(res, fin){
   return h;
 }
 
-async function api(path, method, payload){
+async function api(path, method, payload, timeoutMs){
   var opt = {method: method || 'GET', headers: {'Accept':'application/json'}};
   if(API_KEY) opt.headers['X-Api-Key'] = API_KEY;
   if(payload != null){
@@ -2785,12 +3065,23 @@ async function api(path, method, payload){
     opt.body = JSON.stringify(payload);
   }
   var reqUrl = (path && path.charAt(0) === '/') ? (BASE_PATH + path) : path;
-  var r = await fetch(reqUrl, opt);
-  var d;
-  try{ d = await r.json(); }
-  catch(e){ d = {ok:false, message:'服务返回异常（HTTP ' + r.status + '）'}; }
-  if(r.status === 401) d.message = d.message || '需要 API 密钥：在地址后加 ?key=你的密钥 重新打开状态页';
-  return d;
+  var ms = timeoutMs || (String(path || '').indexOf('/api/update_') === 0 ? 180000 : 18000);
+  var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  var timer = ctrl ? setTimeout(function(){ try{ ctrl.abort(); }catch(e){} }, ms) : null;
+  if(ctrl) opt.signal = ctrl.signal;
+  try{
+    var r = await fetch(reqUrl, opt);
+    var d;
+    try{ d = await r.json(); }
+    catch(e){ d = {ok:false, message:'服务返回异常（HTTP ' + r.status + '）'}; }
+    if(r.status === 401) d.message = d.message || '需要 API 密钥：在地址后加 ?key=你的密钥 重新打开状态页';
+    return d;
+  }catch(e){
+    var isTimeout = e && e.name === 'AbortError';
+    return {ok:false, network_error:true, message:isTimeout ? '请求超时，请检查内核或网络连接' : ('请求失败：' + (e && e.message ? e.message : e))};
+  }finally{
+    if(timer) clearTimeout(timer);
+  }
 }
 
 /* ── 打开内置面板（高亮文字入口，当前窗口） ─────────
@@ -2806,12 +3097,12 @@ async function updateCore(){
   if(BUSY.core) return;
   var el = document.getElementById('ver');
   var cur = el.textContent || '';
-  el.style.color = '#888';
+  el.style.color = 'var(--text-3)';
   el.textContent = '检查中…';
   var chk;
   try{ chk = await api('/api/core_check'); }
   catch(e){ chk = {ok:false, message:'检查失败：' + e}; }
-  el.style.color = BRAND_COLOR;
+  el.style.color = 'var(--accent)';
   el.textContent = cur;
   if(!chk.ok){
     Modal.result('检查更新失败', '<div>' + esc(chk.message || '未知原因') + '</div>' +
@@ -2850,12 +3141,12 @@ async function updatePanel(){
   if(BUSY.panel) return;
   var el = document.getElementById('panelVer');
   var cur = el.textContent || '';
-  el.style.color = '#888';
+  el.style.color = 'var(--text-3)';
   el.textContent = '检查中…';
   var chk;
   try{ chk = await api('/api/panel_check'); }
   catch(e){ chk = {ok:false, message:'检查失败：' + e}; }
-  el.style.color = BRAND_COLOR;
+  el.style.color = 'var(--accent)';
   el.textContent = cur;
   if(!chk.ok){
     Modal.result('检查面板更新失败', '<div>' + esc(chk.message || '未知原因') + '</div>' +
@@ -2934,6 +3225,10 @@ async function editSubModal(curInfo){
   setTimeout(function(){ var el = document.getElementById('subUrlInp'); if(el) el.focus(); }, 30);
   var choice = await act.result;
   if(choice === 'clear'){
+    var yesClear = await Modal.confirm('清除当前订阅？',
+      '<div>清除后将删除已保存的订阅链接（不会立即破坏当前已缓存的运行配置）。</div>',
+      '确认清除', true);
+    if(!yesClear) return;
     var cr = await api('/api/subscription', 'POST', {action:'clear'});
     await Modal.result(cr.ok ? '已清除' : '操作失败', '<div>' + esc(cr.message || '') + '</div>', !!cr.ok);
     load();
@@ -2943,8 +3238,9 @@ async function editSubModal(curInfo){
   var inpN = document.getElementById('subNameInp');
   var inpU = document.getElementById('subUrlInp');
   var n = inpN ? inpN.value.trim() : nameVal;
-  var u = inpU ? inpU.value.trim() : (masked ? '' : urlVal);
-  if(!u){
+  var rawU = inpU ? inpU.value : (masked ? '' : urlVal);
+  var u = String(rawU || '').replace(/\\s+/g, '');
+  if(!u || !/^https?:\\/\\/\\S+/i.test(u)){
     await Modal.result('保存订阅失败', '<div>请输入有效的 http:// 或 https:// 订阅链接</div>', false);
     return;
   }
@@ -2980,8 +3276,8 @@ async function saveInitSub(){
   var nEl = document.getElementById('initSubNameInp');
   var uEl = document.getElementById('initSubUrlInp');
   var n = nEl ? nEl.value.trim() : '';
-  var u = uEl ? uEl.value.trim() : '';
-  if(!u || !/^https?:\\/\\//i.test(u)){
+  var u = uEl ? uEl.value.replace(/\\s+/g, '') : '';
+  if(!u || !/^https?:\\/\\/\\S+/i.test(u)){
     if(errEl){ errEl.textContent = '请输入以 http:// 或 https:// 开头的有效订阅链接'; errEl.style.display = ''; }
     if(uEl) uEl.focus();
     return;
@@ -3008,7 +3304,8 @@ async function clearInitSub(){
   load();
 }
 
-function renderPlatformHints(d){
+function buildPlatformHintsHtml(d){
+  d = d || {};
   var ch = d.install_channel || 'fnos';
   var chMap = {
     desktop: '桌面轻量托盘',
@@ -3021,35 +3318,49 @@ function renderPlatformHints(d){
   var chLabel = chMap[ch] || ch;
   var osArch = (d.os || 'linux') + '/' + (d.arch || 'amd64');
   var lanText = d.allow_lan ? '局域网开放 (0.0.0.0)' : '仅本机 (127.0.0.1)';
-  var pillsEl = document.getElementById('envPills');
-  if(pillsEl){
-    pillsEl.innerHTML =
-      '<span class="env-pill accent">' + esc(chLabel) + '</span>' +
-      '<span class="env-pill">' + esc(osArch) + '</span>' +
-      '<span class="env-pill">' + esc(lanText) + '</span>';
-  }
   var proxyHost = d.allow_lan ? (d.host || HOST || '127.0.0.1') : '127.0.0.1';
-  var pEl = document.getElementById('envProxyTip');
-  if(pEl){
-    pEl.innerHTML = '代理接入：<code>http://' + esc(proxyHost) + ':' + esc(d.proxy_port || PROXY_PORT) +
-      '</code>（HTTP / SOCKS5 混合） · 数据目录：<code>' + esc(d.data_dir || '') + '</code>';
+  var tip = '';
+  if(ch === 'desktop'){
+    tip = d.allow_lan
+      ? '提示：当前已开启局域网共享；右键系统托盘可一键开关操作系统代理、切换规则模式或恢复仅本机监听。'
+      : '提示：桌面端默认仅监听本机防局域网未鉴权暴露；可在系统托盘开启「系统代理」，或需要给手机/局域网设备代理时打开「允许局域网」。';
+  } else if(ch === 'docker'){
+    tip = '提示：容器更新或重建前请确保已挂载 <code>/data</code> 卷；可通过 <code>docker exec &lt;容器&gt; mihomoctl status --json</code> 或远程 CLI 自动化运维。';
+  } else if(ch === 'fnos'){
+    tip = '提示：桌面图标与 <code>:9092/ui/</code> 均走同源反代，局域网与 FN Connect 外网 HTTPS 打开即用；订阅修改与 App 设置实时互通。';
+  } else {
+    tip = '提示：支持通过 <code>mihomoctl doctor --json</code> 体检与自动化调度；如需外网/局域网防护建议设置 <code>MIHOMO_STATUS_KEY</code>。';
   }
-  var cEl = document.getElementById('envChannelTip');
-  if(cEl){
-    var tip = '';
-    if(ch === 'desktop'){
-      tip = d.allow_lan
-        ? '提示：当前已开启局域网共享；右键系统托盘可一键开关操作系统代理、切换规则模式或恢复仅本机监听。'
-        : '提示：桌面端默认仅监听本机防局域网未鉴权暴露；可在系统托盘开启「系统代理」，或需要给手机/局域网设备代理时打开「允许局域网」。';
-    } else if(ch === 'docker'){
-      tip = '提示：容器更新或重建前请确保已挂载 <code>/data</code> 卷；可通过 <code>docker exec &lt;容器&gt; mihomoctl status --json</code> 或远程 CLI 自动化运维。';
-    } else if(ch === 'fnos'){
-      tip = '提示：桌面图标与 <code>:9092/ui/</code> 均走同源反代，局域网与 FN Connect 外网 HTTPS 打开即用；订阅修改与 App 设置实时互通。';
-    } else {
-      tip = '提示：支持通过 <code>mihomoctl doctor --json</code> 体检与自动化调度；如需外网/局域网防护建议设置 <code>MIHOMO_STATUS_KEY</code>。';
-    }
-    cEl.innerHTML = tip;
+  return '<div class="env-pills">' +
+    '<span class="env-pill accent">' + esc(chLabel) + '</span>' +
+    '<span class="env-pill">' + esc(osArch) + '</span>' +
+    '<span class="env-pill">' + esc(lanText) + '</span>' +
+    '</div>' +
+    '<div class="env-line">代理接入：<code>http://' + esc(proxyHost) + ':' + esc(d.proxy_port || PROXY_PORT) +
+    '</code>（HTTP / SOCKS5 混合） · 数据目录：<code>' + esc(d.data_dir || '') + '</code></div>' +
+    '<div class="env-line">' + tip + '</div>' +
+    '<div class="env-links">快捷操作：' +
+    '<a href="javascript:void(0)" id="hintSetupLink">初始化 / 修改订阅地址</a> · ' +
+    '<a href="javascript:void(0)" id="hintRulesLink">自定义规则</a> · ' +
+    '<a href="javascript:void(0)" onclick="openPanel(event)">进入 MetaCubeXD</a></div>';
+}
+
+async function showPlatformHintsModal(){
+  var d = window._lastStatus;
+  if(!d){
+    try{ d = await api('/api/status'); window._lastStatus = d; }catch(e){ d = {}; }
   }
+  var dlg = Modal.show({
+    kind:'confirm',
+    title:'全平台接入与使用提示',
+    body:buildPlatformHintsHtml(d),
+    buttons:[{label:'关闭', value:'close', style:'primary', focus:true}]
+  });
+  var setupLink = document.getElementById('hintSetupLink');
+  if(setupLink) setupLink.onclick = function(){ dlg.close('setup'); openSetupView(); };
+  var rulesLink = document.getElementById('hintRulesLink');
+  if(rulesLink) rulesLink.onclick = function(){ dlg.close('rules'); manageRules(); };
+  await dlg.result;
 }
 
 async function syncInitBanner(d){
@@ -3125,59 +3436,365 @@ async function manageSub(){
   else if(pick === 'edit') editSubModal(info);
 }
 
+var RULE_TYPE_OPTIONS = [
+  {v:'DOMAIN-SUFFIX', lbl:'域名后缀 (DOMAIN-SUFFIX)', ph:'如：openai.com（或直接粘贴网址）'},
+  {v:'DOMAIN', lbl:'精确域名 (DOMAIN)', ph:'如：api.openai.com'},
+  {v:'DOMAIN-KEYWORD', lbl:'域名关键词 (DOMAIN-KEYWORD)', ph:'如：claude'},
+  {v:'DOMAIN-REGEX', lbl:'域名正则 (DOMAIN-REGEX)', ph:'如：^chatgpt\\\\..+\\\\.com$'},
+  {v:'IP-CIDR', lbl:'IPv4 网段 (IP-CIDR)', ph:'如：192.168.10.0/24 或 1.1.1.1/32', noRes:true},
+  {v:'IP-CIDR6', lbl:'IPv6 网段 (IP-CIDR6)', ph:'如：2001:db8::/32', noRes:true},
+  {v:'GEOSITE', lbl:'GeoSite 分组 (GEOSITE)', ph:'如：openai / github / steam'},
+  {v:'GEOIP', lbl:'GeoIP 地区 (GEOIP)', ph:'如：JP / US / CN', noRes:true},
+  {v:'PROCESS-NAME', lbl:'进程名 (PROCESS-NAME)', ph:'如：curl / claude.exe'},
+  {v:'DST-PORT', lbl:'目标端口 (DST-PORT)', ph:'如：443 或 8000-9000'},
+  {v:'RAW', lbl:'完整规则行 (原样识别)', ph:'如：DOMAIN-SUFFIX,example.com 或 IP-CIDR,1.2.3.0/24,no-resolve'}
+];
+var RULE_PRESETS = [
+  {name:'+ 常用 AI', rules:['DOMAIN-SUFFIX,openai.com','DOMAIN-SUFFIX,chatgpt.com','DOMAIN-SUFFIX,oaistatic.com','DOMAIN-SUFFIX,oaiusercontent.com','DOMAIN-SUFFIX,anthropic.com','DOMAIN-SUFFIX,claude.ai','DOMAIN-SUFFIX,gemini.google.com','DOMAIN-SUFFIX,generativelanguage.googleapis.com']},
+  {name:'+ GitHub', rules:['DOMAIN-SUFFIX,github.com','DOMAIN-SUFFIX,githubusercontent.com','DOMAIN-SUFFIX,githubassets.com','DOMAIN-SUFFIX,ghcr.io']},
+  {name:'+ Telegram', rules:['DOMAIN-SUFFIX,t.me','DOMAIN-SUFFIX,telegram.org','IP-CIDR,91.108.4.0/22,no-resolve','IP-CIDR,149.154.160.0/20,no-resolve']},
+  {name:'+ Steam', rules:['DOMAIN-SUFFIX,steampowered.com','DOMAIN-SUFFIX,steamcommunity.com','DOMAIN-SUFFIX,steamstatic.com']}
+];
+
+function splitRuleParts(rule){
+  var s = String(rule || '').trim();
+  var idx = s.indexOf(',');
+  if(idx < 0) return {type: s.toUpperCase(), val: ''};
+  return {type: s.slice(0, idx).trim().toUpperCase(), val: s.slice(idx + 1).trim()};
+}
+
+function buildTypedRule(type, rawVal, noResolve){
+  var v = String(rawVal || '').trim().replace(/^-\\s*/, '');
+  if(!v) return '';
+  if(type === 'RAW' || v.indexOf(',') > 0) return v;
+  if((type === 'DOMAIN-SUFFIX' || type === 'DOMAIN') && /^https?:\\/\\//i.test(v)){
+    try{ v = new URL(v).hostname || v; }catch(e){}
+  }
+  if((type === 'IP-CIDR' || type === 'IP-CIDR6') && v.indexOf('/') < 0){
+    v += (type === 'IP-CIDR6' || v.indexOf(':') >= 0) ? '/128' : '/32';
+  }
+  var out = type + ',' + v;
+  if(noResolve && (type === 'IP-CIDR' || type === 'IP-CIDR6' || type === 'GEOIP')) out += ',no-resolve';
+  return out;
+}
+
 async function manageRules(){
   var data = await api('/api/custom_rules');
-  var rules = (data && data.rules) || [];
-  function buildHtml(list){
-    var h = '<div class="m-note" style="margin-top:0">规则统一走 <code>@@CUSTOM_RULE_GROUP@@</code> 独立策略组（可在 MetaCubeXD 面板自由切换直连或任意节点组），订阅更新不会被覆盖。</div>' +
-      '<div class="r-add"><input class="m-inp" id="newRuleInp" placeholder="如：example.ai 或 DOMAIN-SUFFIX,example.com">' +
-      '<button type="button" class="btn primary" id="addRuleBtn">添加</button></div><div class="r-list" id="rulesListBox">';
-    if(!list.length){
-      h += '<div class="m-note" style="margin:8px 0">暂无自定义规则</div>';
-    } else {
-      for(var i=0;i<list.length;i++){
-        h += '<div class="r-item"><code>' + esc(list[i]) + '</code>' +
-          '<button type="button" class="r-del" data-rule="' + esc(list[i]) + '">删除</button></div>';
-      }
-    }
-    return h + '</div><div class="m-note" id="rulesStatusNote"></div>';
+  var state = {
+    rules: (data && data.rules) ? data.rules.slice() : [],
+    tab: 'list',
+    type: 'DOMAIN-SUFFIX',
+    noResolve: true,
+    filter: '',
+    editIdx: -1,
+    busy: false,
+    statusText: (data && !data.ok) ? (data.message || '读取规则失败') : '',
+    statusCls: (data && !data.ok) ? 'err' : ''
+  };
+
+  function typeOptMeta(t){
+    for(var i=0;i<RULE_TYPE_OPTIONS.length;i++) if(RULE_TYPE_OPTIONS[i].v === t) return RULE_TYPE_OPTIONS[i];
+    return RULE_TYPE_OPTIONS[0];
   }
+
+  function formatReloadNote(prefix, res){
+    if(!res || !res.ok) return {cls:'err', msg:(res && res.message) || '操作失败'};
+    if(res.reloaded === false) return {cls:'warn', msg:prefix + '（内核热重载未确认：' + (res.reload_message || '稍后自动生效') + '）'};
+    return {cls:'ok', msg:prefix + '，已热重载生效'};
+  }
+
+  function buildHtml(){
+    var meta = typeOptMeta(state.type);
+    var h = '<div class="m-note" style="margin-top:0">所有规则统一归入 <code>@@CUSTOM_RULE_GROUP@@</code> 独立策略组（可在 MetaCubeXD 切换直连或任意节点组），更新订阅时自动保留。</div>' +
+      '<div class="r-tabs">' +
+      '<button type="button" class="r-tab' + (state.tab === 'list' ? ' on' : '') + '" data-rtab="list">规则列表（' + state.rules.length + '）</button>' +
+      '<button type="button" class="r-tab' + (state.tab === 'bulk' ? ' on' : '') + '" data-rtab="bulk">批量编辑 / 导入</button>' +
+      '</div>';
+
+    if(state.tab === 'list'){
+      h += '<div class="r-builder">' +
+        '<select class="m-inp r-type" id="ruleTypeSel" aria-label="规则类型">';
+      for(var i=0;i<RULE_TYPE_OPTIONS.length;i++){
+        var o = RULE_TYPE_OPTIONS[i];
+        h += '<option value="' + esc(o.v) + '"' + (o.v === state.type ? ' selected' : '') + '>' + esc(o.lbl) + '</option>';
+      }
+      h += '</select>' +
+        '<input class="m-inp r-val" id="newRuleInp" placeholder="' + esc(meta.ph) + '">' +
+        '<button type="button" class="btn primary" id="addRuleBtn">添加</button>' +
+        '</div>';
+      if(meta.noRes){
+        h += '<div class="r-opt"><label><input type="checkbox" id="ruleNoResChk"' + (state.noResolve ? ' checked' : '') + '> 附加 <code>no-resolve</code>（跳过本地 DNS 解析）</label></div>';
+      }
+      h += '<div class="r-presets"><span class="r-presets-lbl">常用预设：</span>';
+      for(var p=0;p<RULE_PRESETS.length;p++){
+        h += '<button type="button" class="r-preset" data-preset="' + p + '">' + esc(RULE_PRESETS[p].name) + '</button>';
+      }
+      h += '</div>';
+
+      var q = state.filter.trim().toLowerCase();
+      var shown = [];
+      for(var k=0;k<state.rules.length;k++){
+        if(!q || state.rules[k].toLowerCase().indexOf(q) >= 0) shown.push({idx:k, rule:state.rules[k]});
+      }
+      h += '<div class="r-tools">' +
+        '<input class="m-inp" id="ruleFilterInp" placeholder="搜索规则…" value="' + esc(state.filter) + '">' +
+        '<span class="r-count">' + (q ? ('匹配 ' + shown.length + ' / ' + state.rules.length + ' 条') : ('共 ' + state.rules.length + ' 条')) + '</span>' +
+        '<button type="button" class="r-op" id="copyRulesBtn"' + (state.rules.length ? '' : ' disabled') + '>复制全部</button>' +
+        '<button type="button" class="r-del" id="clearRulesBtn"' + (state.rules.length ? '' : ' disabled') + '>清空</button>' +
+        '</div>';
+
+      h += '<div class="r-list" id="rulesListBox">';
+      if(!state.rules.length){
+        h += '<div class="m-note" style="margin:10px 0;text-align:center">暂无自定义规则：可上方选择类型添加，或点常用预设一键导入。</div>';
+      } else if(!shown.length){
+        h += '<div class="m-note" style="margin:10px 0;text-align:center">没有匹配 “' + esc(state.filter) + '” 的规则</div>';
+      } else {
+        for(var j=0;j<shown.length;j++){
+          var item = shown[j], idx = item.idx, sp = splitRuleParts(item.rule);
+          if(state.editIdx === idx){
+            h += '<div class="r-item"><div class="r-edit-row">' +
+              '<input class="m-inp" id="editRuleInp" value="' + esc(item.rule) + '">' +
+              '<button type="button" class="btn primary" id="saveEditRuleBtn">保存</button>' +
+              '<button type="button" class="r-op" id="cancelEditRuleBtn">取消</button>' +
+              '</div></div>';
+          } else {
+            h += '<div class="r-item">' +
+              '<div class="r-main"><span class="r-badge">' + esc(sp.type) + '</span>' +
+              '<span class="r-valtxt">' + esc(sp.val || item.rule) + '</span></div>' +
+              '<div class="r-ops">' +
+              '<button type="button" class="r-op" data-move="-1" data-idx="' + idx + '" title="上移"' + (idx === 0 || q ? ' disabled' : '') + '>↑</button>' +
+              '<button type="button" class="r-op" data-move="1" data-idx="' + idx + '" title="下移"' + (idx === state.rules.length - 1 || q ? ' disabled' : '') + '>↓</button>' +
+              '<button type="button" class="r-op" data-edit="' + idx + '">编辑</button>' +
+              '<button type="button" class="r-del" data-rule="' + esc(item.rule) + '">删除</button>' +
+              '</div></div>';
+          }
+        }
+      }
+      h += '</div>';
+    } else {
+      h += '<div class="m-note">每行一条规则（支持粘贴带 <code>- </code> 前缀的 Clash 配置片段，空行与 <code>#</code> 注释行自动忽略）。</div>' +
+        '<textarea class="r-textarea" id="rulesBulkTa" placeholder="例如：&#10;DOMAIN-SUFFIX,openai.com&#10;IP-CIDR,1.1.1.1/32,no-resolve&#10;example.ai">' + esc(state.rules.join('\\n')) + '</textarea>' +
+        '<div class="r-bulk-acts">' +
+        '<button type="button" class="btn" id="bulkAddBtn">增量追加</button>' +
+        '<button type="button" class="btn primary" id="bulkSetBtn">保存并覆盖全部</button>' +
+        '</div>';
+    }
+
+    h += '<div class="r-status' + (state.statusCls ? (' ' + state.statusCls) : '') + '" id="rulesStatusNote">' + esc(state.statusText) + '</div>';
+    return h;
+  }
+
   var dlg = Modal.show({
-    kind:'confirm', title:'自定义规则', body:buildHtml(rules),
+    kind:'confirm', title:'自定义规则', body:buildHtml(), wide:true,
     buttons:[{label:'关闭', value:'close', style:'primary'}]
   });
+
+  function repaint(focusId){
+    dlg.swap({body:buildHtml()});
+    bindEvents();
+    if(focusId){
+      var fel = document.getElementById(focusId);
+      if(fel && fel.focus){ try{ fel.focus(); }catch(e){} }
+    }
+  }
+
+  function setStatus(cls, msg){
+    state.statusCls = cls || '';
+    state.statusText = msg || '';
+    var note = document.getElementById('rulesStatusNote');
+    if(note){
+      note.className = 'r-status' + (state.statusCls ? (' ' + state.statusCls) : '');
+      note.textContent = state.statusText;
+    }
+  }
+
+  async function applyMutate(payload, okPrefix, focusId){
+    if(state.busy) return;
+    state.busy = true;
+    try{
+      var r = await api('/api/custom_rules', 'POST', payload);
+      if(!r.ok){
+        setStatus('err', r.message || '操作失败');
+        return false;
+      }
+      var fresh = await api('/api/custom_rules');
+      if(fresh && fresh.ok) state.rules = fresh.rules || [];
+      state.editIdx = -1;
+      var st = formatReloadNote(okPrefix, r);
+      state.statusCls = st.cls;
+      state.statusText = st.msg;
+      repaint(focusId);
+      load();
+      return true;
+    }finally{
+      state.busy = false;
+    }
+  }
+
+  function parseBulkLines(raw){
+    var out = [], lines = String(raw || '').split(/\\r?\\n/);
+    for(var i=0;i<lines.length;i++){
+      var s = lines[i].trim();
+      if(!s || s.charAt(0) === '#') continue;
+      s = s.replace(/^-\\s*/, '').trim();
+      if(s) out.push(s);
+    }
+    return out;
+  }
+
   function bindEvents(){
     var box = document.getElementById('mBody');
     if(!box) return;
-    var addBtn = document.getElementById('addRuleBtn');
-    var inp = document.getElementById('newRuleInp');
-    var note = document.getElementById('rulesStatusNote');
-    async function doAdd(){
-      var val = inp ? inp.value.trim() : '';
-      if(!val) return;
-      var r = await api('/api/custom_rules', 'POST', {action:'add', rule:val});
-      if(r.ok){
-        var fresh = await api('/api/custom_rules');
-        dlg.swap({body:buildHtml((fresh && fresh.rules) || [])});
-        bindEvents();
-        load();
-      } else if(note){
-        note.textContent = r.message || '添加失败';
-      }
+    var tabs = box.querySelectorAll('[data-rtab]');
+    for(var t=0;t<tabs.length;t++){
+      tabs[t].onclick = function(){
+        state.tab = this.getAttribute('data-rtab');
+        state.editIdx = -1;
+        setStatus('', '');
+        repaint(state.tab === 'bulk' ? 'rulesBulkTa' : 'newRuleInp');
+      };
     }
-    if(addBtn) addBtn.onclick = doAdd;
-    if(inp) inp.onkeydown = function(e){ if(e.key === 'Enter'){ e.preventDefault(); e.stopPropagation(); doAdd(); } };
-    var dels = box.querySelectorAll('.r-del');
-    for(var i=0;i<dels.length;i++){
-      dels[i].onclick = async function(){
-        var rule = this.getAttribute('data-rule');
-        var r = await api('/api/custom_rules', 'POST', {action:'remove', rule:rule});
-        if(r.ok){
-          var fresh = await api('/api/custom_rules');
-          dlg.swap({body:buildHtml((fresh && fresh.rules) || [])});
-          bindEvents();
-          load();
-        }
+
+    if(state.tab === 'list'){
+      var typeSel = document.getElementById('ruleTypeSel');
+      if(typeSel){
+        typeSel.onchange = function(){
+          var draft = document.getElementById('newRuleInp') ? document.getElementById('newRuleInp').value : '';
+          state.type = this.value;
+          repaint('newRuleInp');
+          var ni = document.getElementById('newRuleInp');
+          if(ni) ni.value = draft;
+        };
+      }
+      var noResChk = document.getElementById('ruleNoResChk');
+      if(noResChk){
+        noResChk.onchange = function(){ state.noResolve = !!this.checked; };
+      }
+      var addBtn = document.getElementById('addRuleBtn');
+      var inp = document.getElementById('newRuleInp');
+      async function doAdd(){
+        var raw = inp ? inp.value.trim() : '';
+        if(!raw){ setStatus('err', '请输入要添加的域名、IP 或规则内容'); if(inp) inp.focus(); return; }
+        var rule = buildTypedRule(state.type, raw, state.noResolve);
+        var ok = await applyMutate({action:'add', rule:rule}, '已添加规则', 'newRuleInp');
+        if(ok && document.getElementById('newRuleInp')) document.getElementById('newRuleInp').value = '';
+      }
+      if(addBtn) addBtn.onclick = doAdd;
+      if(inp) inp.onkeydown = function(e){
+        if(e.isComposing || e.keyCode === 229) return;
+        if(e.key === 'Enter'){ e.preventDefault(); e.stopPropagation(); doAdd(); }
+      };
+
+      var presets = box.querySelectorAll('[data-preset]');
+      for(var p=0;p<presets.length;p++){
+        presets[p].onclick = function(){
+          var item = RULE_PRESETS[Number(this.getAttribute('data-preset'))];
+          if(item) applyMutate({action:'add', rules:item.rules}, '已应用预设「' + item.name.replace('+ ','') + '」');
+        };
+      }
+
+      var flt = document.getElementById('ruleFilterInp');
+      if(flt){
+        flt.oninput = function(){
+          var pos = this.selectionStart;
+          state.filter = this.value;
+          repaint('ruleFilterInp');
+          var f2 = document.getElementById('ruleFilterInp');
+          if(f2 && pos != null){ try{ f2.setSelectionRange(pos, pos); }catch(e){} }
+        };
+      }
+
+      var copyBtn = document.getElementById('copyRulesBtn');
+      if(copyBtn){
+        copyBtn.onclick = async function(){
+          var txt = state.rules.join('\\n');
+          try{
+            if(navigator.clipboard && navigator.clipboard.writeText){
+              await navigator.clipboard.writeText(txt);
+            } else {
+              var ta = document.createElement('textarea');
+              ta.value = txt; document.body.appendChild(ta); ta.select();
+              document.execCommand('copy'); document.body.removeChild(ta);
+            }
+            setStatus('ok', '已复制 ' + state.rules.length + ' 条规则到剪贴板');
+          }catch(e){
+            setStatus('err', '复制失败，可切到「批量编辑」手动全选复制');
+          }
+        };
+      }
+
+      var clrBtn = document.getElementById('clearRulesBtn');
+      if(clrBtn){
+        clrBtn.onclick = function(){
+          if(!state.rules.length) return;
+          if(this.getAttribute('data-armed') !== '1'){
+            this.setAttribute('data-armed', '1');
+            this.textContent = '确认清空?';
+            setStatus('warn', '再次点击「确认清空?」将移除全部自定义规则');
+            return;
+          }
+          applyMutate({action:'set', rules:[]}, '已清空全部自定义规则');
+        };
+      }
+
+      var moves = box.querySelectorAll('[data-move]');
+      for(var m=0;m<moves.length;m++){
+        moves[m].onclick = function(){
+          var idx = Number(this.getAttribute('data-idx'));
+          var delta = Number(this.getAttribute('data-move'));
+          var target = idx + delta;
+          if(target < 0 || target >= state.rules.length) return;
+          var next = state.rules.slice();
+          var tmp = next[idx]; next[idx] = next[target]; next[target] = tmp;
+          applyMutate({action:'set', rules:next}, '已调整规则顺序');
+        };
+      }
+
+      var edits = box.querySelectorAll('[data-edit]');
+      for(var ed=0;ed<edits.length;ed++){
+        edits[ed].onclick = function(){
+          state.editIdx = Number(this.getAttribute('data-edit'));
+          repaint('editRuleInp');
+        };
+      }
+
+      var saveEditBtn = document.getElementById('saveEditRuleBtn');
+      var cancelEditBtn = document.getElementById('cancelEditRuleBtn');
+      var editInp = document.getElementById('editRuleInp');
+      function doSaveEdit(){
+        var v = editInp ? editInp.value.trim() : '';
+        if(!v){ setStatus('err', '规则内容不能为空'); return; }
+        var next = state.rules.slice();
+        next[state.editIdx] = v;
+        applyMutate({action:'set', rules:next}, '已更新规则');
+      }
+      if(saveEditBtn) saveEditBtn.onclick = doSaveEdit;
+      if(cancelEditBtn) cancelEditBtn.onclick = function(){ state.editIdx = -1; repaint(); };
+      if(editInp) editInp.onkeydown = function(e){
+        if(e.isComposing || e.keyCode === 229) return;
+        if(e.key === 'Enter'){ e.preventDefault(); e.stopPropagation(); doSaveEdit(); }
+        else if(e.key === 'Escape'){ e.preventDefault(); e.stopPropagation(); state.editIdx = -1; repaint(); }
+      };
+
+      var dels = box.querySelectorAll('.r-del[data-rule]');
+      for(var i=0;i<dels.length;i++){
+        dels[i].onclick = function(){
+          var rule = this.getAttribute('data-rule');
+          applyMutate({action:'remove', rule:rule}, '已删除规则');
+        };
+      }
+    } else {
+      var ta = document.getElementById('rulesBulkTa');
+      var bAdd = document.getElementById('bulkAddBtn');
+      var bSet = document.getElementById('bulkSetBtn');
+      if(bAdd) bAdd.onclick = function(){
+        var arr = parseBulkLines(ta ? ta.value : '');
+        if(!arr.length){ setStatus('err', '没有可追加的有效规则行'); return; }
+        applyMutate({action:'add', rules:arr}, '已增量追加 ' + arr.length + ' 条输入');
+      };
+      if(bSet) bSet.onclick = function(){
+        var arr = parseBulkLines(ta ? ta.value : '');
+        applyMutate({action:'set', rules:arr}, '已保存覆盖（共 ' + arr.length + ' 条）');
       };
     }
   }
@@ -3206,13 +3823,13 @@ async function loadSysProxy(){
       if(sp.has_backup && sp.backup_server){
         txt += ' · 关闭恢复 ' + esc(sp.backup_server);
       }
-      el.innerHTML = '<span style="color:#1a9e4e">' + txt + '</span>';
+      el.innerHTML = '<span style="color:var(--ok)">' + txt + '</span>';
       el.onclick = function(){ toggleSysProxy(false); };
     } else if(sp.external || sp.enabled){
-      el.innerHTML = '<span style="color:#d97706">外部代理生效中（' + esc(sp.server || '其他代理') + ' · 点击接管为本机 127.0.0.1:@@PROXY_PORT@@）</span>';
+      el.innerHTML = '<span style="color:var(--warn)">外部代理生效中（' + esc(sp.server || '其他代理') + ' · 点击接管为本机 127.0.0.1:@@PROXY_PORT@@）</span>';
       el.onclick = function(){ toggleSysProxy(true); };
     } else {
-      el.innerHTML = '<span style="color:#999">未开启（点击开启）</span>';
+      el.innerHTML = '<span style="color:var(--text-3)">未开启（点击开启）</span>';
       el.onclick = function(){ toggleSysProxy(true); };
     }
   }catch(e){}
@@ -3238,12 +3855,34 @@ async function coreControlModal(d){
   load();
 }
 
+var _loadingStatus = false;
 async function load(){
+  if(_loadingStatus) return;
+  _loadingStatus = true;
   try{
-    var d = await api('/api/status');
+    var d = await api('/api/status', 'GET', null, 8000);
+    if(!d || d.network_error){
+      var apiEl0 = document.getElementById('api');
+      var dotEl0 = document.getElementById('apiDot');
+      var stText0 = document.getElementById('apiStateText');
+      if(apiEl0){ apiEl0.textContent = '断开'; apiEl0.className = 'pill down'; }
+      if(dotEl0) dotEl0.className = 'dot off';
+      if(stText0){ stText0.textContent = '连接断开'; stText0.style.color = 'var(--err)'; }
+      return;
+    }
+    window._lastStatus = d;
     var apiEl = document.getElementById('api');
-    if(d.ok){ apiEl.textContent = '在线'; apiEl.className = 'pill ok'; }
-    else { apiEl.textContent = '离线'; apiEl.className = 'pill down'; }
+    var dotEl = document.getElementById('apiDot');
+    var stText = document.getElementById('apiStateText');
+    if(d.ok){
+      apiEl.textContent = '在线'; apiEl.className = 'pill ok';
+      if(dotEl) dotEl.className = 'dot on pulse';
+      if(stText){ stText.textContent = '在线'; stText.style.color = 'var(--ok)'; }
+    } else {
+      apiEl.textContent = '离线'; apiEl.className = 'pill down';
+      if(dotEl) dotEl.className = 'dot off';
+      if(stText){ stText.textContent = '离线'; stText.style.color = 'var(--err)'; }
+    }
     if(d.managed_core){
       apiEl.style.cursor = 'pointer';
       apiEl.title = '点击控制内核启停 / 重启';
@@ -3258,7 +3897,7 @@ async function load(){
     var ver = document.getElementById('ver');
     if(!BUSY.core && !(tasks.core && tasks.core.running)){
       ver.textContent = d.version ? 'v' + d.version : '—';
-      ver.style.color = '@@BRAND@@';
+      ver.style.color = 'var(--accent)';
       ver.onclick = updateCore;
       ver.title = '点击检查并更新内核';
     } else { ver.textContent = '更新中…'; ver.onclick = null; }
@@ -3266,7 +3905,7 @@ async function load(){
     var pv = document.getElementById('panelVer');
     if(!BUSY.panel && !(tasks.panel && tasks.panel.running)){
       pv.onclick = updatePanel;
-      pv.style.color = '@@BRAND@@';
+      pv.style.color = 'var(--accent)';
       if(d.panel_version){
         pv.textContent = 'v' + d.panel_version;
         pv.title = '点击检查并更新内置面板（不中断代理）';
@@ -3283,8 +3922,12 @@ async function load(){
     } else { pv.textContent = '更新中…'; pv.onclick = null; }
 
     document.getElementById('mode').textContent = d.mode || '—';
-    document.getElementById('nodes').textContent = d.proxies == null ? '—' : d.proxies;
-    document.getElementById('rules').textContent = d.rules == null ? '—' : d.rules;
+    var pxTxt = d.proxies == null ? '—' : d.proxies;
+    var rlTxt = d.rules == null ? '—' : d.rules;
+    document.getElementById('nodes').textContent = pxTxt;
+    document.getElementById('rules').textContent = rlTxt;
+    var ns = document.getElementById('nodesSum'); if(ns) ns.textContent = pxTxt;
+    var rs = document.getElementById('rulesSum'); if(rs) rs.textContent = rlTxt;
     var crEl = document.getElementById('customRules');
     if(crEl){
       crEl.textContent = (d.custom_rules == null ? 0 : d.custom_rules) + ' 条';
@@ -3304,23 +3947,81 @@ async function load(){
       if(d.subscription_configured){
         var nm = d.subscription_name || '订阅配置', n = d.sub_proxies || 0;
         if(n > 0){
-          subsEl.innerHTML = '<span style="color:#1a9e4e">' + esc(nm) + ' · 已启用</span>';
+          subsEl.innerHTML = '<span style="color:var(--ok)">' + esc(nm) + ' · 已启用</span>';
           window._subAuto = true;
         } else {
-          subsEl.innerHTML = '<span style="color:#999">' + esc(nm) + ' · 未获取到节点</span>';
+          subsEl.innerHTML = '<span style="color:var(--text-3)">' + esc(nm) + ' · 未获取到节点</span>';
           if(!window._subAuto){ window._subAuto = true; setTimeout(updateSub, 400); }
         }
       } else {
-        subsEl.innerHTML = '<span style="color:#999">未配置（点击配置）</span>';
+        subsEl.innerHTML = '<span style="color:var(--text-3)">未配置（点击配置）</span>';
         window._subAuto = true;
       }
     }
     if(d.system_proxy_supported){ loadSysProxy(); }
     else { var sr = document.getElementById('sysProxyRow'); if(sr) sr.style.display = 'none'; }
-    renderPlatformHints(d);
     syncInitBanner(d);
   }catch(e){}
+  finally{ _loadingStatus = false; }
 }
+/* ── 四态主题切换（跟随系统 / 亮色 / 暗色 / 狂野派，对齐 CreditDaddy） ── */
+var THEME_KEY = 'mihomo-core-theme';
+function resolveThemeMode(mode){
+  if(mode === 'brutal') return 'brutal';
+  if(mode === 'dark') return 'dark';
+  if(mode === 'light') return 'light';
+  return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+}
+function applyThemeMode(mode){
+  mode = (mode === 'light' || mode === 'dark' || mode === 'brutal') ? mode : 'auto';
+  try{ localStorage.setItem(THEME_KEY, mode); }catch(e){}
+  var actual = resolveThemeMode(mode);
+  if(actual === 'dark' || actual === 'brutal') document.documentElement.setAttribute('data-theme', actual);
+  else document.documentElement.removeAttribute('data-theme');
+  var meta = document.getElementById('metaThemeColor');
+  if(meta) meta.setAttribute('content', actual === 'dark' ? '#0a0a0c' : (actual === 'brutal' ? '#fff6e5' : '#f5f6f8'));
+  var segs = document.querySelectorAll('#themeSeg .seg-btn');
+  for(var i=0;i<segs.length;i++){
+    segs[i].classList.toggle('on', segs[i].getAttribute('data-theme-mode') === mode);
+  }
+}
+function closeHeaderMenu(){
+  var pop = document.getElementById('hmenuPop');
+  if(pop) pop.classList.remove('show');
+}
+(function initHeaderMenuAndTheme(){
+  var saved = 'auto';
+  try{ saved = localStorage.getItem(THEME_KEY) || 'auto'; }catch(e){}
+  applyThemeMode(saved);
+  if(window.matchMedia){
+    var mq = window.matchMedia('(prefers-color-scheme: dark)');
+    var onSys = function(){
+      var cur = 'auto';
+      try{ cur = localStorage.getItem(THEME_KEY) || 'auto'; }catch(e){}
+      if(cur === 'auto') applyThemeMode('auto');
+    };
+    if(mq.addEventListener) mq.addEventListener('change', onSys);
+    else if(mq.addListener) mq.addListener(onSys);
+  }
+  var seg = document.getElementById('themeSeg');
+  if(seg){
+    seg.addEventListener('click', function(e){
+      var b = e.target && e.target.closest ? e.target.closest('[data-theme-mode]') : null;
+      if(!b) return;
+      applyThemeMode(b.getAttribute('data-theme-mode'));
+    });
+  }
+  var btn = document.getElementById('btnHeaderMenu');
+  var pop = document.getElementById('hmenuPop');
+  if(btn && pop){
+    btn.addEventListener('click', function(e){
+      e.stopPropagation();
+      pop.classList.toggle('show');
+    });
+    pop.addEventListener('click', function(e){ e.stopPropagation(); });
+    document.addEventListener('click', closeHeaderMenu);
+  }
+})();
 load(); setInterval(load, 5000);
 </script></body></html>
 """
@@ -3330,9 +4031,8 @@ def render_page(note=None):
     """渲染状态页。note='panel_not_ready' 时提示面板尚未挂载（桌面图标走这条路进来）。"""
     hint = ""
     if note == "panel_not_ready":
-        hint = ('<div style="background:#fff7ed;border:1px solid #ffd7ad;border-radius:10px;'
-                'padding:10px 14px;margin-bottom:14px;color:#8a4b00;font-size:13px;line-height:1.6">'
-                '面板还没挂载到内核上：点上面「面板版本」安装并挂载，'
+        hint = ('<div class="notice">'
+                '面板还没挂载到内核上：点下面「面板版本」安装并挂载，'
                 '或在应用中心重启应用后重试。</div>')
     out = (PAGE
            .replace("@@HINT@@", hint)

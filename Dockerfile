@@ -51,7 +51,7 @@ LABEL org.opencontainers.image.description="Mihomo Core with built-in MetaCubeXD
 RUN apk --no-cache upgrade && apk --no-cache add ca-certificates tzdata curl su-exec && \
     addgroup -S mihomo && adduser -S -G mihomo -h /data mihomo
 
-ARG APP_VERSION=2.0.0
+ARG APP_VERSION=2.1.0
 ENV PYTHONUNBUFFERED=1 \
     MIHOMO_APP_VERSION=${APP_VERSION} \
     MIHOMO_DATA_DIR=/data \

@@ -1,6 +1,6 @@
 ; Mihomo Core Windows 安装脚本 (Inno Setup 6)
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.1.0"
 #endif
 #ifndef StageDir
   #define StageDir "dist\MihomoCore"

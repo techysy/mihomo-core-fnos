@@ -1,5 +1,26 @@
 # Changelog
 
+## [2.1.0] - 2026-12-17
+
+### 家族设计语言重构、全平台自适应排版、独立自定义规则组与拖拽浮钮升级
+
+- **状态页家族设计语言重构（`app/status_server.py`）**：
+  - 对齐家族设计语言，引入 CSS 变量与四态外观切换（**跟随系统 / 亮色 / 暗色 / 狂野派 Neo-Brutalism**，持久化至 `localStorage['mihomo-core-theme']` 并防闪烁预加载），并修复狂野派主题危险按钮对比度及各主题选项可读性。
+  - 顶栏 `.head` 采用品牌 SVG 角标 + 标题副栏 + 「全平台接入与使用提示」胶囊入口 + 右上角聚合菜单（含 GitHub 项目主页与 Releases 外链）；主体采用 `.panel` 外壳 + `.toolbar` 实时呼吸灯状态条与快捷操作按钮（「订阅管理」「自定义规则」「打开 MetaCubeXD」）+ `.list` 双栏对称卡片（桌面/fnOS 窗口双栏，移动端自动收拢单栏）。
+  - 修复 fnOS 桌面窗口等较矮视口下因 `align-items:center` 与负向 `translateY` 导致的顶部裁切问题，改用列向弹性容器与 `margin:auto 0`（短屏弹窗同步改为 `overflow-y:auto` 防裁切）。
+  - 「全平台接入与使用提示」由主页平铺改为点击弹窗按需展示；保留底部 `.meta-tip` 面板入口与状态页工具栏入口，不再重复放置状态页浮窗按钮。
+- **「自定义规则」弹窗升级与前后端健壮性加固（`app/status_server.py`）**：
+  - 重构为「规则列表」与「批量编辑 / 导入」双标签页，支持结构化规则类型选择、网址域名自动提取、`no-resolve` 勾选、常用预设一键导入、搜索过滤、行内编辑与排序；
+  - 加固前端请求超时与断连状态提示、输入法组合态回车防误关、清除订阅二次确认与操作防连点锁，以及后端规则格式校验与错误过滤。
+- **MetaCubeXD 面板浮钮拖拽增强（`app/status_server.py`）**：
+  - 面板内「← 状态页」浮钮新增六点抓手图标 `.mh-grip`（顶栏停靠时自动隐藏）、拦截原生 `dragstart` 并改由 `window` 级监听 `pointermove`/`pointerup`/`pointercancel`，支持自由拖拽定位（`localStorage['mihomo-core-home-pos']` 持久化）与右键复位。
+- **内核策略、订阅计数与系统代理修复（`app/core_manager.py` / `app/mihomoctl` / `desktop/`）**：
+  - 兼容流式 `proxies:` 节点计数，新增独立自定义规则策略组并自动迁移旧版 `💬 Ai平台` 规则。
+  - 修复外部系统代理识别、备份与关闭时恢复机制，并在桌面托盘侧同步兼容。
+- **文档与 CI 矩阵完善**：
+  - 精简 `README.md` / `README.en.md` 并拆出 `docs/CLI-AND-API.md`、`docs/USER-GUIDE.md`、`docs/RELEASE.md`；补充 `desktop/icon.png`、PyPI/winget/Homebrew workflow 与 Windows UTF-8 测试修复。
+- **测试**：`scripts/selftest.py` 扩展至 **356 项**离线全量自测，并通过多视口与四态主题无头浏览器实测验证。
+
 ## [2.0.0] - 2026-12-15
 
 ### 全平台重构：桌面轻量托盘、Docker、Linux Server、PyPI / Homebrew / winget、订阅初始化页与 Agent CLI（兼容 fnOS 1.2.6 升级）
